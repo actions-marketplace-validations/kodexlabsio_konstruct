@@ -314,8 +314,12 @@ def test_the_example_without_definitions_proposes_its_metrics(undefined_jaffle: 
         'one row per customer',
         'sum',
     )
-    assert by_name['order amount'].formula == 'SUM(raw_payments.amount / 100)'
-    assert by_name['order amount'].grain == 'one row per order'
+    # finance_orders.order_value has the same SQL at the same grain, so the two are one proposal,
+    # named after either column.
+    order = next(m for m in every if 'orders.amount' in {c.column for c in m.columns})
+    assert {c.column for c in order.columns} == {'orders.amount', 'finance_orders.order_value'}
+    assert order.formula == 'SUM(raw_payments.amount / 100)'
+    assert order.grain == 'one row per order'
     assert by_name['number of orders'].aggregation == 'count'
     assert by_name['payment count'].formula == 'COUNT(DISTINCT stg_payments.payment_id)'
     assert by_name['payment amount'].grain == 'one row per payment'
@@ -462,8 +466,12 @@ def test_dbt_semantic_layer_metrics_are_read_and_shown() -> None:
     assert [m['name'] for m in found] == ['ratio', 'revenue', 'typical', 'unique_orders']
     g = _shop()
     g.meta['dbt_metrics'] = found
+    # The project's own term of the metric's name is the metric, with none of dbt's filters.
+    own = [m for m in metrics(g).metrics if m.name == 'Revenue']
+    assert [m.source for m in own] == ['definitions'] and not any('{{' in f for f in own[0].filters)
+    g.meta['dbt_metrics'] = [{**m, 'label': 'Gross revenue'} if m['name'] == 'revenue' else m for m in found]
     every = {m.name: m for m in metrics(g).metrics}
-    revenue = every['Revenue']
+    revenue = every['Gross revenue']
     assert (revenue.source, revenue.confidence, revenue.status, revenue.proposed) == (
         'dbt semantic layer',
         'declared',
@@ -623,7 +631,10 @@ def _proposals(g: Graph) -> dict[str, Any]:
     return {m.name: m for m in metrics(g).metrics if m.proposed}
 
 
-def test_extremes_medians_ratios_and_mixed_aggregates_are_not_proposed() -> None:
+def test_medians_and_windows_are_not_proposed_and_extremes_and_ratios_of_aggregates_are() -> None:
+    """A rate or a margin of totals is a number of its relation's grain, never summed, and so is
+    the largest or smallest of a measure; a median, a running total and a label chosen by a count
+    are not proposed."""
     g = _shop()
     customers = g.nodes['model.shop.customers']
     for name, expression in (
@@ -633,18 +644,35 @@ def test_extremes_medians_ratios_and_mixed_aggregates_are_not_proposed() -> None
         ('revenue_per_order', 'SUM(db.main.payments.amount) / COUNT(db.main.orders.order_id)'),
         ('gross_margin_amount', 'SUM(db.main.payments.amount) - SUM(db.main.payments.amount) * 0.2'),
         ('running_total', 'SUM(db.main.payments.amount) OVER (ORDER BY db.main.payments.payment_id)'),
+        ('customer_type', "CASE WHEN COUNT(db.main.orders.order_id) > 1 THEN 'returning' ELSE 'new' END"),
+        (
+            'retention_rate',
+            'CASE WHEN COUNT(db.main.orders.order_id) > 0 THEN SUM(db.main.payments.amount) * 1.0 / '
+            'COUNT(db.main.orders.order_id) END',
+        ),
     ):
         column = g.add_column(customers, name, data_type='DOUBLE')
         column.attrs['expression'] = expression
         g.add_edge(column.id, 'model.shop.payments#amount', 'derived_from', transform='transformed')
     proposed = _proposals(g)
     columns = {c.column for m in proposed.values() for c in m.columns}
-    assert not columns & {f'customers.{n}' for n in ('largest_payment', 'smallest_amount', 'typical_spend')}
-    assert not columns & {
-        'customers.revenue_per_order',
-        'customers.gross_margin_amount',
-        'customers.running_total',
-    }
+    assert not columns & {f'customers.{n}' for n in ('typical_spend', 'running_total', 'customer_type')}
+    extremes = sorted(
+        (m.name, m.aggregation, m.additive)
+        for m in proposed.values()
+        if m.aggregation in ('maximum', 'minimum')
+    )
+    assert extremes == [
+        ('largest payment', 'maximum', False),
+        ('smallest amount', 'minimum', False),
+    ]
+    ratios = [m for m in proposed.values() if m.source == 'aggregate' and m.aggregation is None]
+    assert sorted((m.name, m.aggregation, m.additive) for m in ratios) == [
+        ('gross margin amount', None, False),
+        ('retention rate', None, False),
+        ('revenue per order', None, False),
+    ]
+    assert all('a ratio of aggregates: a sum of it over rows is not a total' in m.evidence for m in ratios)
 
 
 def test_a_value_repeated_from_a_coarser_grain_is_not_proposed() -> None:
@@ -925,3 +953,26 @@ def test_a_relation_grouped_in_two_readings_by_one_key_keeps_its_grain() -> None
     g.add_edge(total.id, 'model.shop.orders#amount', 'derived_from', transform='transformed')
     [proposed] = [m for m in metrics(g).metrics if [c.column for c in m.columns] == ['spend.total']]
     assert proposed.grain == 'one row per customer'
+
+
+def test_each_column_s_sql_is_parsed_once_however_many_tests_read_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whether a column is an aggregate, a ratio, a row-level measure or a flag is read from one
+    parse of its SQL, not one parse for each test, which cost a quarter of a second a build."""
+    import sqlglot
+
+    from konstruct.semantics import world
+
+    graph = _shop()
+    ontology = derive(graph)
+    world._parsed.cache_clear()
+    parsed: list[str] = []
+    real = sqlglot.parse_one
+
+    def counted(sql: str, *args: object, **kwargs: object) -> object:
+        parsed.append(sql)
+        return real(sql, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(sqlglot, 'parse_one', counted)
+    all_metrics(graph, ontology, compose=False)
+    all_metrics(graph, ontology, compose=False)
+    assert parsed and len(parsed) == len(set(parsed))

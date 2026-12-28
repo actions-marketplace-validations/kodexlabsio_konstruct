@@ -82,8 +82,11 @@ def axe_violations(page: Any) -> list[str]:
     spec = importlib.util.find_spec('axe_playwright_python')
     if spec is None or spec.origin is None:
         pytest.skip('axe-playwright-python is not installed')
-    script = Path(spec.origin).parent / 'axe.min.js'
-    page.add_script_tag(path=str(script))
+    script = (Path(spec.origin).parent / 'axe.min.js').read_text(encoding='utf-8')
+    # Evaluated through the browser's debugging protocol rather than added as a script element, so
+    # the page's Content-Security-Policy stays in force while axe runs: an MCP App view's frame
+    # refuses inline scripts, and Chrome does not lift that for a sandboxed frame on bypass_csp.
+    page.evaluate(f'() => {{ {script}\n}}')
     result = page.evaluate('tags => axe.run(document, {runOnly: {type: "tag", values: tags}})', WCAG)
     return [
         f'{v["id"]}: {", ".join(" ".join(n["target"]) for n in v["nodes"][:3])}' for v in result['violations']
@@ -112,7 +115,7 @@ def test_overview_and_model_page(jaffle_built_graph: Path, open_page: Any) -> No
     assert page.inner_text('#page h1') == 'jaffle_shop'
     assert page.title() == 'jaffle_shop · Konstruct'
     stats = page.inner_text('#stats')
-    assert '44\ncolumns' in stats and '5\nmodels' in stats
+    assert '48\ncolumns' in stats and '6\nmodels' in stats
     assert 'Column lineage' in page.inner_text('#page')
 
     # The project tree opens the model's page, with its lineage docked beneath it.
@@ -162,6 +165,24 @@ def test_overview_and_model_page(jaffle_built_graph: Path, open_page: Any) -> No
 
 
 @pytest.mark.dbt
+def test_a_copy_button_selects_the_text_where_the_clipboard_is_out_of_reach(
+    jaffle_built_graph: Path, open_page: Any
+) -> None:
+    page = open_page(jaffle_built_graph / 'konstruct-out' / 'graph.html', '#/node/model.jaffle_shop.orders')
+    page.add_init_script("Object.defineProperty(navigator, 'clipboard', { value: undefined })")
+    page.reload()
+    page.wait_for_selector('#sec-code .copy')
+    written = page.inner_text('#sec-code code.sr-only')
+    page.click('#sec-code .copy')
+    assert page.inner_text('#sec-code .copy') == 'Selected: copy it with your keyboard'
+    # The exact text, with none of the line numbers the block draws beside it.
+    assert page.evaluate('String(getSelection())') == written
+    assert "ref('stg_payments')" in written and not written.startswith('1')
+    # Another version is other text, not selected yet.
+    page.click('#sec-code [role="tab"]:text("Compiled")')
+    assert page.inner_text('#sec-code .copy') == 'Copy'
+
+
 def test_links_selectors_and_full_screen(jaffle_built_graph: Path, open_page: Any) -> None:
     graph = jaffle_built_graph / 'konstruct-out' / 'graph.html'
     # Links that earlier versions wrote still open their node.
@@ -176,6 +197,7 @@ def test_links_selectors_and_full_screen(jaffle_built_graph: Path, open_page: An
     assert sorted(graph_ids(page)) == [
         'exposure.jaffle_shop.customer_dashboard',
         'model.jaffle_shop.customers',
+        'model.jaffle_shop.finance_orders',
         'model.jaffle_shop.orders',
         'model.jaffle_shop.stg_orders',
         'table.jaffle_shop.reporting.customer_ltv',
@@ -267,8 +289,8 @@ def test_columns_theme_language_and_export(jaffle_built_graph: Path, open_page: 
     page = open_page(jaffle_built_graph / 'konstruct-out' / 'graph.html', '#/lineage', accept_downloads=True)
     page.wait_for_selector('#nodes [data-id]')
     page.click('#columns')
-    assert page.locator('.row[data-col]').count() == 44
-    assert page.locator('.edge.column').count() == 36
+    assert page.locator('.row[data-col]').count() == 48
+    assert page.locator('.edge.column').count() == 40
     page.click('#columns')
     page.click("[data-toggle='model.jaffle_shop.customers']")
     assert page.locator('.row[data-col]').count() == 8
@@ -524,6 +546,7 @@ def test_hostile_text_is_shown_as_text(tmp_path: Path, open_page: Any) -> None:
     assert page.locator('#page img').count() == 0
 
 
+@pytest.mark.timing
 def test_a_large_graph_stays_responsive(tmp_path: Path, open_page: Any) -> None:
     graph = Graph()
     for i in range(1200):

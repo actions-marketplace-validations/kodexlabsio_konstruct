@@ -8,6 +8,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,6 +17,8 @@ from konstruct.interfaces import console as console_module
 from konstruct.interfaces.cli import main
 from konstruct.interfaces.console import Console, colour_enabled, style_for, terminal_width, unicode_enabled
 from konstruct.interfaces.layout import Branch, Style, Text, pairs, sql, table, tree, wrap
+
+from .conftest import cpu_seconds
 
 ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 
@@ -197,7 +200,7 @@ def test_impact_of_a_relation_is_a_tree_of_relations(jaffle_built_graph: Path) -
     text = str(Project(jaffle_built_graph).impact('stg_orders'))
     assert '\nLineage\n  stg_orders ' in text
     assert re.search(r'^  \|  `- customer_ltv +table +via jaffle_shop_daily\.build_customer_ltv$', text, re.M)
-    assert '\nColumns (9)\n' in text
+    assert '\nColumns (12)\n' in text
 
 
 # SQL
@@ -343,7 +346,7 @@ def test_a_mistyped_command_is_corrected(capsys: pytest.CaptureFixture[str]) -> 
     err = capsys.readouterr().err.splitlines()
     assert err == [
         "konstruct: error: unknown command 'imapct'",
-        '  did you mean impact?',
+        '  did you mean impact or simulate?',
         '  run konstruct --help for its options and examples',
     ]
 
@@ -359,7 +362,12 @@ def test_a_mistyped_command_is_corrected_whether_python_quotes_the_choices(
     assert capsys.readouterr().err.splitlines()[1] == '  did you mean impact?'
 
 
-def test_help_groups_the_commands_and_each_command_has_examples(capsys: pytest.CaptureFixture[str]) -> None:
+def test_help_groups_the_commands_and_each_command_has_examples(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # main() sets the style help is drawn in for the stream it writes to, so a test before this one
+    # that ran main() on a terminal would leave help coloured; the help here is drawn plain.
+    monkeypatch.setattr(cli, '_help_style', Style())
     help_text = cli.parser().format_help()
     for title, names in cli.GROUPS:
         assert f'\n{title}\n' in help_text
@@ -587,7 +595,7 @@ def test_empty_results_say_so() -> None:
         str(Definitions('zzz', column=orders))
         == 'No business term defines orders. Add one to definitions.yml.'
     )
-    assert str(Conflicts(candidates=3)) == 'No conflicting definitions among 3 computed columns.'
+    assert str(Conflicts(candidates=3)) == 'No likely conflicting definitions among 3 computed columns.'
 
 
 # Review cases: plain text is whole, widths are display widths, and the work is linear
@@ -604,9 +612,9 @@ def test_piped_text_is_never_shortened(jaffle_built_graph: Path) -> None:
 
 def test_sql_highlighting_is_linear() -> None:
     formula = 'SUM(orders.amount * 2) + ' * 25_000 + "'x'"
-    started = time.perf_counter()
+    started = cpu_seconds()
     highlighted = sql(formula)
-    elapsed = time.perf_counter() - started
+    elapsed = cpu_seconds() - started
     assert highlighted.plain == formula and len(formula) > 600_000
     assert elapsed < 3  # quadratic concatenation took about 20 s at this size
 
@@ -752,3 +760,55 @@ def test_usage_errors_honour_no_color_and_name_the_commands_help(
         'konstruct: error: unrecognized arguments: --bogus',
         '  run konstruct impact --help for its options and examples',
     ]
+
+
+def test_text_from_the_repository_cannot_drive_the_terminal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    """A file, model or column name, or a warning that quotes one, is the repository's text: a
+    control or formatting character in it (an ANSI escape, a bidirectional override) reaches the
+    terminal as a space, so it cannot colour the output, move the cursor or reorder a line."""
+    project = tmp_path / 'project'
+    (project / 'sql').mkdir(parents=True)
+    (project / 'sql' / 'bad\x1b[31mred‮.sql').write_text('create table t as select ((( from\n')
+    assert main(['-q', 'build', str(project), '--no-dbt', '--no-warehouse']) in (0, 1)
+    captured = capsys.readouterr()
+    for stream in (captured.out, captured.err):
+        assert '\x1b' not in stream and '‮' not in stream
+    assert 'sql/bad [31mred .sql' in captured.out
+    screen = Terminal()
+    clean_env.setattr(sys, 'stdout', screen)
+    clean_env.setattr(sys, 'stderr', screen)
+    assert main(['-q', 'build', str(project), '--no-dbt', '--no-warehouse']) in (0, 1)
+    out = screen.getvalue()
+    assert 'sql/bad [31mred .sql' in out and '‮' not in out
+    assert not [code for code in ESCAPE.findall(out) if code == '\x1b[31m'], out
+    console = Console(colour=True)
+    console.err = io.StringIO()
+    console.warn('a warning about x\x1b[2Jy‮', 'a detail about \x1b]0;title\x07')
+    console.info('a hint about \x1b[31mz')
+    console.error('cannot read \x1b[31mw; it is \x1b[1Abroken', hint='look at \x1b[31mv')
+    written = ESCAPE.sub('', console.err.getvalue())
+    assert '\x1b' not in written and '‮' not in written and '\x07' not in written
+    assert 'x [2Jy ' in written and 'it is  [1Abroken' in written
+
+
+def test_a_style_and_a_text_copy_and_pickle() -> None:
+    import copy
+    import pickle
+
+    from konstruct.interfaces.layout import Style, Text
+
+    style = Style(colour=1, unicode=None, width=80)  # type: ignore[arg-type]
+    assert (style.colour, style.unicode) == (True, False)
+    text = Text('ab', ('cd', 'dim'), whole=True)
+
+    def repickled(value: Any) -> Any:
+        return pickle.loads(pickle.dumps(value))
+
+    for copied in (copy.copy, copy.deepcopy, repickled):
+        assert copied(style) == style
+        made = copied(text)
+        assert (made.parts, made.width, made.whole) == (text.parts, text.width, True)
+    style.colour = 0  # type: ignore[assignment]
+    assert style.colour is False

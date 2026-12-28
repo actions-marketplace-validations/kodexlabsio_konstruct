@@ -76,6 +76,22 @@ def test_a_metric_by_a_property_of_the_entity_it_refers_to() -> None:
     )
 
 
+def test_a_sum_the_definition_does_not_declare_is_only_inferred() -> None:
+    # Revenue's term names the column that holds it and says nothing of how its values combine:
+    # an average or a ratio defined in prose would be summed all the same.
+    result = _compile(_shop(), 'revenue', by=['customer.name'])
+    [fact] = [f for f in result.facts if f.kind == 'aggregation']
+    assert (fact.name, fact.confidence) == ('SUM(orders.amount)', 'inferred')
+    assert (
+        'the aggregation SUM(orders.amount) is only inferred: Revenue does not declare how its values '
+        'combine across rows; adding up orders.amount is read from its SQL'
+    ) in result.flags
+    # Read as it is, one row per row of its relation, nothing is aggregated and nothing inferred.
+    g = _shop()
+    _not_null(g, 'model.shop.orders#order_id')
+    assert not [f for f in _compile(g, 'revenue', by=['order']).facts if f.kind == 'aggregation']
+
+
 def _not_null(g: Graph, column: str) -> None:
     test = g.add_node(Node(f'test.shop.not_null_{column}', 'test', 'not_null', attrs={'test': 'not_null'}))
     g.add_edge(test.id, column, 'tests')
@@ -431,8 +447,9 @@ def test_lifetime_value_by_customer_is_the_models_own_column(project: Project) -
     column = project.graph.resolve('customers.customer_lifetime_value')[0]
     compiled = checker.form(_value(result).sql(dialect='duckdb'))
     model = checker.form(None, column)
-    # In canonical form, composed down to source, the compiled SQL is the model's own formula.
-    assert compiled.formula == model.formula == 'SUM(jaffle_shop.main.raw_payments.amount / 100)'
+    # In canonical form, composed down to source with constant factors taken out of the sum, the
+    # compiled SQL is the model's own formula.
+    assert compiled.formula == model.formula == 'SUM(jaffle_shop.main.raw_payments.amount) / 100'
     assert compiled.sources == model.sources
     assert result.confidence == 'declared' and result.flags == []
 

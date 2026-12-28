@@ -48,7 +48,7 @@ def test_composition_crosses_from_an_airflow_sql_file_into_dbt(project: Project)
     assert result.steps[0].conditions == ['WHERE: customers.customer_lifetime_value > 0']
     text = str(result)
     assert 'In terms of sources\n  = SUM(raw_payments.amount / 100)' in text
-    assert '\n      WHERE  customers.customer_lifetime_value > 0\n' in text
+    assert '\n      filtered by  customers.customer_lifetime_value > 0\n' in text
     data = result.to_dict()
     assert data['composed'] == 'SUM(raw_payments.amount / 100)'
     assert json.loads(json.dumps(data)) == data
@@ -330,14 +330,40 @@ def test_composed_text_is_the_composed_tree_printed(tmp_path: Path) -> None:
     con.close()
     (tmp_path / 'big').mkdir()
     make_project(tmp_path / 'big', 60, 6)
-    for root in (tmp_path, tmp_path / 'big'):
+    (tmp_path / 'quoted').mkdir()
+    make_project(tmp_path / 'quoted', 40, 6, database='wh-1')
+    # Readings of a model joined to itself, over a database whose name needs quotes and over a
+    # table function with a lambda in a formula.
+    pairs = tmp_path / 'pairs'
+    pairs.mkdir()
+    (pairs / 'stg.sql').write_text(
+        'create table main.stg as select price * 2 as price, id, '
+        'list_transform(tags, x -> x || \'a\') as tags from "ds6-module-2".ingestion.items'
+    )
+    (pairs / 'fn.sql').write_text(
+        "create table main.fn as select id, amount * 2 as amount from read_parquet(getvariable('x'))"
+    )
+    (pairs / 'pairs.sql').write_text(
+        'create table main.pairs as select a.id, sum(a.price - b.price) as gap, a.tags, '
+        'max(f.amount - g.amount) as spread from main.stg a join main.stg b on b.id = a.id '
+        'join main.fn f on f.id = a.id join main.fn g on g.id = b.id group by a.id, a.tags'
+    )
+    (pairs / 'top.sql').write_text(
+        'create table main.top as select p.gap + q.gap as total, p.tags, p.spread from main.pairs p '
+        'join main.pairs q on q.id = p.id'
+    )
+    for root in (tmp_path, tmp_path / 'big', tmp_path / 'quoted', pairs):
         project = Project(root)
-        project.build(run_dbt=False)
-        explainer = Explainer(project.graph)
+        project.build(run_dbt=False, warehouses=False, dialect='duckdb')
         columns = [n for n in project.graph.nodes.values() if n.kind == 'column']
         assert columns
-        for column in columns:
-            assert explainer.composed_text(column) == _tree_text(Explainer(project.graph), column), column.id
+        for qualified in (False, True):
+            explainer = Explainer(project.graph, qualified=qualified)
+            for column in columns:
+                expected = _tree_text(Explainer(project.graph, qualified=qualified), column)
+                assert explainer.composed_text(column) == expected, column.id
+    texts = [Explainer(project.graph).composed_text(c) for c in columns]
+    assert any(t is not None and '#(stg#1)(pairs#2)' in t for t in texts), texts
 
 
 TEXT_INPUTS = {
@@ -568,6 +594,161 @@ def test_each_reading_of_a_model_read_twice_composes_down_as_its_own(tmp_path: P
     assert pairs.conditions == ['GROUP BY: "base#1".id', 'JOIN ON: "base#2".customer_id = "base#1".id']
 
 
+def test_readings_and_clauses_are_worded_in_the_text(tmp_path: Path) -> None:
+    """The text explain prints names a reading of a relation in words, not by the label that tells
+    readings apart in the formula (``"orders#(base#1)"``), and each clause plainly; the formula
+    itself, which locks and identities compare, keeps the label."""
+    (tmp_path / 'base.sql').write_text(
+        'create table main.base as select id, customer_id, amount * 2 as amount from raw.orders'
+    )
+    (tmp_path / 'pairs.sql').write_text(
+        'create table main.pairs as select o.id, max(o.amount - p.amount) as gap from main.base o '
+        'join main.base p on p.customer_id = o.id group by o.id'
+    )
+    (tmp_path / 'ranked.sql').write_text(
+        'create table main.ranked as select o.id, sum(o.amount) as total, '
+        'row_number() over (order by sum(o.amount)) as place from raw.orders o '
+        'left join raw.customers c on c.id = o.customer_id group by o.id'
+    )
+    project = Project(tmp_path)
+    project.build(warehouses=False, run_dbt=False)
+    result = project.explain('pairs.gap')
+    assert result.composed == 'MAX(("orders#(base#1)".amount * 2) - ("orders#(base#2)".amount * 2))'
+    text = str(result)
+    assert '#' not in text and 'BY' not in text and 'JOIN' not in text, text
+    assert (
+        '= MAX((orders.amount (read through the first reading of base) * 2) - '
+        '(orders.amount (read through the second reading of base) * 2))'
+    ) in text
+    assert 'grouped by  base.id (first reading)' in text
+    assert 'joined on   base.customer_id (second reading) = base.id (first reading)' in text
+    text = str(project.explain('ranked.place'))
+    assert 'BEFORE' not in text and 'WINDOW' not in text, text
+    assert 'grouped by      orders.id  (before the window functions)' in text
+    assert 'left joined on  customers.id = orders.customer_id  (before the window functions)' in text
+
+
+@pytest.mark.parametrize(
+    ('text', 'worded'),
+    [
+        ('"base#1".id > 0', 'base.id (first reading) > 0'),
+        (
+            'ecom."raw_orders#(stg_orders)".order_total',
+            'ecom.raw_orders.order_total (read through stg_orders)',
+        ),
+        ('`t#2`.amount', 't.amount (second reading)'),
+        # A string that holds what reads like a label, a column whose quoted name holds ``#``, and
+        # a name with ``#`` that is not quoted are not labels: Konstruct quotes each label it writes,
+        # and a label always qualifies a column.
+        ("x = 'abc#1'", None),
+        ('x = \'"base#1".id\' and "base#1".id = 2', 'x = \'"base#1".id\' and base.id (first reading) = 2'),
+        ('orders."ADDR#2" = 1', None),
+        ('ADDR#2 + 1', None),
+        ('orders.ADDR#2.x', None),
+    ],
+)
+def test_only_a_label_konstruct_wrote_is_worded(text: str, worded: str | None) -> None:
+    from konstruct.analysis.explain import readable
+
+    assert readable(text) == (text if worded is None else worded)
+
+
+def test_a_database_whose_name_needs_quotes_composes_down_to_its_source(tmp_path: Path) -> None:
+    """A database named ``ds6-module-2`` is quoted wherever the formula names it: printed bare, it
+    reads back as a subtraction, which names no column, so the formula has no sources."""
+    from konstruct.analysis.explain import Explainer
+
+    (tmp_path / 'stg.sql').write_text(
+        'create table main.stg as select price * 2 as price, id from "ds6-module-2".ingestion.items'
+    )
+    (tmp_path / 'pairs.sql').write_text(
+        'create table main.pairs as select a.id, sum(a.price - b.price) as gap from main.stg a '
+        'join main.stg b on b.id = a.id group by a.id'
+    )
+    project = Project(tmp_path)
+    graph = project.build(dialect='duckdb', warehouses=False, run_dbt=False).graph
+    result = project.explain('pairs.gap')
+    assert result.composed == 'SUM(("items#(stg#1)".price * 2) - ("items#(stg#2)".price * 2))'
+    assert result.sources == ['items.price']
+    composed = Explainer(graph, qualified=True).composed_text(graph.nodes['table.main.pairs#gap'])
+    assert composed == (
+        'SUM(("ds6-module-2".ingestion."items#(main.stg#1)".price * 2)'
+        ' - ("ds6-module-2".ingestion."items#(main.stg#2)".price * 2))'
+    )
+
+
+@pytest.mark.parametrize('dialect', ['duckdb', 'snowflake', 'bigquery', 'tsql'])
+def test_a_quoted_name_is_read_as_the_parser_reads_it(dialect: str) -> None:
+    """The fast path that builds a qualified column without the parser reads quoted parts too, and
+    reads them as the parser does."""
+    import sqlglot
+
+    from konstruct.analysis.explain import _Namer
+    from konstruct.core.graph import Graph
+    from konstruct.core.sql import _sql_name
+
+    namer = _Namer(Graph(), dialect)
+    for name in ['ds6-module-2.ingestion.orders#1.order-id', 'db.main.a"b.x', 'db.main.t.2024', 'm.t.x']:
+        text = _sql_name(name, dialect)
+        assert namer.parse(text) == sqlglot.parse_one(text, read=dialect), text
+
+
+def test_a_reading_of_a_relation_built_from_a_table_function_is_not_put_on_its_schema(
+    tmp_path: Path,
+) -> None:
+    """A table function's column is of no relation where it reads no files by a literal path: it
+    is named by the call, so composing through a reading of the model that reads it names no schema
+    as that reading (``main#(base#1)``), and each reading still names its own rows: the gap is not
+    a column less itself. A lambda's parameter is no column read."""
+    (tmp_path / 'base.sql').write_text(
+        'create table main.base as select id, amount * 2 as amount, '
+        "list_transform(tags, x -> x || 'a') as tags from read_parquet(getvariable('x'))"
+    )
+    (tmp_path / 'pairs.sql').write_text(
+        'create table main.pairs as select o.id, max(o.amount - p.amount) as gap, o.tags from main.base o '
+        'join main.base p on p.id = o.id group by o.id, o.tags'
+    )
+    project = Project(tmp_path)
+    project.build(dialect='duckdb', warehouses=False, run_dbt=False)
+    rows = "read_parquet(getvariable('x'))"
+    assert project.explain('pairs.gap').composed == (
+        f'MAX(("{rows}#(base#1)".amount * 2) - ("{rows}#(base#2)".amount * 2))'
+    )
+    assert (
+        project.explain('pairs.tags').composed
+        == f'LIST_TRANSFORM("{rows}#(base#1)".tags, LAMBDA x : x || \'a\')'
+    )
+
+
+def test_a_formula_composes_down_to_the_files_a_model_reads(tmp_path: Path) -> None:
+    """Files read by a literal path are a relation, so a formula built on a model that reads them
+    composes to their columns, which are its sources; a self-join of a model names each reading."""
+    (tmp_path / 'sales.sql').write_text(
+        "create table main.sales as select id, country, sum(amount) as amount from read_parquet('data/sales/*.parquet') "
+        'group by 1, 2'
+    )
+    (tmp_path / 'pairs.sql').write_text(
+        'create table main.pairs as select o.id, o.amount - p.amount as gap from main.sales o '
+        'join main.sales p on p.id = o.id'
+    )
+    project = Project(tmp_path)
+    graph = project.build(dialect='duckdb', warehouses=False, run_dbt=False).graph
+    # Qualified, as a review and a diff print it: the path as written, not the key's escapes.
+    from konstruct.analysis.explain import Explainer
+
+    assert Explainer(graph, qualified=True).composed_text(graph.nodes['table.main.sales#amount']) == (
+        'SUM(file.parquet."data/sales/*.parquet".amount)'
+    )
+    amount = project.explain('sales.amount')
+    assert amount.composed == 'SUM("data/sales/*.parquet".amount)'
+    assert amount.sources == ['data/sales/*.parquet.amount']
+    gap = project.explain('pairs.gap')
+    assert gap.composed == (
+        'SUM("data/sales/*.parquet#(sales#2)".amount) - SUM("data/sales/*.parquet#(sales#1)".amount)'
+    )
+    assert gap.sources == ['data/sales/*.parquet.amount']
+
+
 JOINED_ON_TRUE = (
     'create table main.pairs as select a.id, b.amount from raw.orders a left join raw.orders b on true '
     'left join raw.orders c on c.customer_id = b.customer_id'
@@ -592,5 +773,23 @@ def test_a_join_named_for_its_reading_is_shortened_as_other_names_are(
         capsys.readouterr()
         assert main(['--no-color', '-C', str(root), *args]) == 0
         out = capsys.readouterr().out
-        assert 'LEFT JOIN "orders#1" ON' in out, out
-        assert 'raw."orders#1" ON' not in out
+        assert 'left joined to orders (first reading) on' in out, out
+        assert 'raw.orders' not in out
+
+
+def test_a_relation_named_in_four_parts_is_named_without_error() -> None:
+    """A relation in a project, a catalog and a schema (``proj.cat.sch.orders``) has four parts:
+    its columns are named with every part, the first two as one catalog."""
+    from konstruct.analysis.explain import _Namer
+    from konstruct.core.graph import Graph, Node
+
+    graph = Graph()
+    relation = Node(
+        id='table.proj.cat.sch.orders', kind='table', name='orders', relation='proj.cat.sch.orders'
+    )
+    graph.add_node(relation)
+    namer = _Namer(graph, 'bigquery')
+    namer.qualified = True
+    assert namer.column('amount', relation).sql(dialect='bigquery') == 'proj.cat.sch.orders.amount'
+    namer.qualified = False
+    assert namer.column('amount', relation).sql(dialect='bigquery') == 'orders.amount'

@@ -13,7 +13,9 @@ from konstruct import Project
 from konstruct.analysis.identity import Formulas, column_fingerprints, fingerprint
 from konstruct.core.graph import Graph, Node
 
+from .conftest import cpu_seconds
 from .test_gate import git
+from .test_microsoft_review import best_of_both
 
 pytestmark = pytest.mark.scale
 
@@ -21,17 +23,19 @@ MODELS = 300
 COLUMNS = 15
 
 
-def make_project(root: Path, models: int = MODELS, columns_per_model: int = COLUMNS) -> None:
+def make_project(
+    root: Path, models: int = MODELS, columns_per_model: int = COLUMNS, database: str = 'wh'
+) -> None:
     """A dbt project of ``models`` models in layers (each joins two earlier models through CTEs),
-    its manifest and catalog, and Airflow DAGs that run it in groups of 50. Also used by
-    .kodex/scripts/benchmark.py."""
+    its manifest and catalog, and Airflow DAGs that run it in groups of 50, in ``database``. Also
+    used by .kodex/scripts/benchmark.py."""
     (root / 'models').mkdir(parents=True)
     (root / 'dbt_project.yml').write_text('name: big\nprofile: big\n')
     nodes: dict[str, Any] = {}
     catalog: dict[str, Any] = {}
 
     def relation(name: str) -> str:
-        return f'"wh"."analytics"."{name}"'
+        return f'"{database}"."analytics"."{name}"'
 
     for index in range(models):
         name = f'm{index:03}'
@@ -60,7 +64,7 @@ def make_project(root: Path, models: int = MODELS, columns_per_model: int = COLU
             'name': name,
             'alias': name,
             'package_name': 'big',
-            'database': 'wh',
+            'database': database,
             'schema': 'analytics',
             'relation_name': relation(name),
             'original_file_path': f'models/{name}.sql',
@@ -113,12 +117,16 @@ def give_entities(graph: Graph) -> None:
     graph.changed()
 
 
-def test_large_project(tmp_path: Path) -> None:
+def test_large_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # One worker, so that the full build's CPU time is one analysis of each model, as the update's
+    # is, rather than up to eight workers' starts and imports added together. Once the build no
+    # longer reads KONSTRUCT_WORKERS, setting it does nothing.
+    monkeypatch.setenv('KONSTRUCT_WORKERS', '1')
     make_project(tmp_path)
     project = Project(tmp_path)
-    started = time.perf_counter()
+    started = cpu_seconds()
     result = project.build(run_dbt=False, warehouses=False)
-    full = time.perf_counter() - started
+    full = cpu_seconds() - started
     graph = result.graph
     assert graph.warnings == []
     assert sum(1 for n in graph.nodes.values() if n.kind == 'model') == MODELS
@@ -129,9 +137,9 @@ def test_large_project(tmp_path: Path) -> None:
     # The best of three, as a single run on a busy hosted runner can take half a full build.
     timings = []
     for _ in range(3):
-        started = time.perf_counter()
+        started = cpu_seconds()
         again = project.build(update=True, run_dbt=False, warehouses=False)
-        timings.append(time.perf_counter() - started)
+        timings.append(cpu_seconds() - started)
         assert again.cache_misses == 0
     incremental = min(timings)
     assert incremental < full / 2, f'--update took {incremental:.1f}s against {full:.1f}s'
@@ -175,9 +183,9 @@ def test_graph_json_is_written_and_read_back_fast(tmp_path: Path) -> None:
     written = tmp_path / 'again.json'
     timings = []
     for _ in range(3):
-        started = time.perf_counter()
+        started = cpu_seconds()
         built.write(written)
-        timings.append(time.perf_counter() - started)
+        timings.append(cpu_seconds() - started)
     assert written.read_bytes() == path.read_bytes()
     read = Graph.read(path)
     read.write(written)
@@ -341,7 +349,7 @@ def test_workers_import_nothing_from_the_project(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv('KONSTRUCT_WORKERS', '2')
     make_project(tmp_path, 40, 4)
     marker = tmp_path / 'ran'
-    for module in ('orjson', 'sqlglot', 'konstruct'):
+    for module in ('json', 'sqlglot', 'konstruct'):
         (tmp_path / f'{module}.py').write_text(f'open({str(marker)!r}, "w").write("{module}")\n')
     monkeypatch.chdir(tmp_path)
     graph = Project(tmp_path).build(warehouses=False, run_dbt=False).graph
@@ -413,7 +421,7 @@ def test_workers_keep_their_directory_off_the_path() -> None:
     workers = build._Workers()
     directory = None
     try:
-        assert workers.map([['select 1 as a', 'duckdb', None, None, None, None, []]]) is not None
+        assert workers.map([['select 1 as a', 'duckdb', None, None, None, None, [], '']]) is not None
         directory = workers.directory
         assert directory is not None and not any(Path(directory).iterdir())
     finally:
@@ -565,16 +573,16 @@ def test_orchestrator_files_are_found_and_read_at_scale(tmp_path: Path) -> None:
     dags, assets, others = 400, 100, 1000
     make_orchestrator_repo(tmp_path, dags, others, assets)
     config = load_config(tmp_path)
-    started = time.perf_counter()
+    started = cpu_seconds()
     found_dags = discover_dag_files(config)
     found_assets = discover_dagster_files(config)
-    discovery = time.perf_counter() - started
+    discovery = cpu_seconds() - started
     assert len(found_dags) == dags
     assert {p.parent.parent.name for p in found_dags} == {'dags'}
     assert len(found_assets) == assets
-    started = time.perf_counter()
+    started = cpu_seconds()
     parsed = [parse_file(path) for path in found_dags]
-    reading = time.perf_counter() - started
+    reading = cpu_seconds() - started
     assert all(len(d) == 1 and len(d[0].tasks) == 6 and d[0].warnings == [] for d in parsed)
     seven = {d[0].dag_id: d[0] for d in parsed}['feed_7']
     assert seven.dependencies == [
@@ -639,7 +647,10 @@ def test_conflicts_and_the_gate_stay_fast(tmp_path: Path) -> None:
     gated = time.process_time() - started
     assert {f.rule for f in result.findings} == {'conflicting-definition'}
     assert len(result.findings) == tables - 1
-    assert gated < 1, f'the gate took {gated:.1f}s of CPU'
+    # Against the whole comparison on the same machine, not a fixed budget: the gate works out one
+    # column's pairs where find_conflicts works out every column's, so a slow or busy runner slows
+    # both alike.
+    assert gated < whole / 4, f'the gate took {gated:.2f}s of CPU, every conflict {whole:.2f}s'
     # The same findings as from every conflict, which is what the gate is given when a plugin's check runs.
     assert gate(graph, diff, find_conflicts(graph)).findings == result.findings
     print(f'\n{tables} tables: conflicts {whole:.2f}s of CPU, the gate after one edit {gated:.2f}s')
@@ -731,3 +742,133 @@ def test_formulas_with_presences_of_many_terms_stay_cheap() -> None:
     assert lineage < 10, f'7,000 columns over a presence of 243 terms took {lineage:.1f}s of CPU'
     assert fresh < 1, f'a lineage of 4,000 models adding two CASEs each took {fresh:.1f}s of CPU'
     assert flat < 5, f'a sum of 5 CASEs and 2,000 columns took {flat:.1f}s of CPU'
+
+
+def test_odcs_export_and_check_at_scale(tmp_path: Path) -> None:
+    """A contract for every model of the generated project, and the stream checked back against the
+    graph with no finding (as .kodex/scripts/benchmark.py measures them)."""
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / '.kodex' / 'scripts' / 'benchmark.py'
+    spec = importlib.util.spec_from_file_location('benchmark', script)
+    assert spec is not None and spec.loader is not None
+    benchmark = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(benchmark)
+    make_project(tmp_path)
+    graph = Project(tmp_path).build(run_dbt=False, warehouses=False).graph
+    found = benchmark.world_model(graph, MODELS)
+    assert found['odcs_contracts'] == MODELS
+    assert found['odcs_export_s'] < 10 and found['odcs_check_s'] < 10, found
+    print(f'\n{MODELS} models: export {found["odcs_export_s"]}s, check {found["odcs_check_s"]}s')
+
+
+def test_the_findings_a_build_ends_with_stay_fast(tmp_path: Path) -> None:
+    """The findings walk the columns that read none of the project's own and compare the conflicting
+    pairs once, so on 2,000 models they add a second or so to a build. CPU time, bounded at about
+    ten times what a laptop takes."""
+    from konstruct.analysis.findings import top_findings
+
+    make_project(tmp_path, 2000, 20)
+    project = Project(tmp_path)
+    graph = project.build(run_dbt=False, warehouses=False).graph
+    started = cpu_seconds()
+    result = top_findings(graph, project.out_dir, project.root)
+    taken = cpu_seconds() - started
+    # The generated measures differ by grain and joins, none by what it counts: no conflict is
+    # confident, so the findings lead with the widest reach, then the column read most, a c00 of
+    # the first layer that its readers copy and join on.
+    assert [f.kind for f in result.findings] == ['reach', 'read']
+    assert taken < 10, f'the findings took {taken:.1f}s of CPU'
+    print(f'\n2000 models: the findings took {taken:.2f}s of CPU')
+
+
+def _changed_models(root: Path, models: int, sources: int) -> float:
+    """The CPU time, best of three, of the manifest at a commit that changes ``models`` models, each
+    reading two of ``sources`` sources and the model before it."""
+    from konstruct.inputs import dbt
+    from konstruct.inputs.dbt_commit import manifest_at
+
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text('name: shop\nprofile: shop\n')
+    tables = ''.join(f'      - name: t{j}\n' for j in range(sources))
+    (root / 'models' / 'sources.yml').write_text(
+        f'version: 2\nsources:\n  - name: raw\n    tables:\n{tables}'
+    )
+    nodes: dict[str, Any] = {}
+    for i in range(models):
+        reads = [f"{{{{ source('raw', 't{(i * k) % sources}') }}}}" for k in (7, 13)]
+        reads += [f"{{{{ ref('m{i - 1}') }}}}"] if i else []
+        (root / 'models' / f'm{i}.sql').write_text(f'select * from {" join ".join(reads)} using (id)\n')
+        nodes[f'model.shop.m{i}'] = {
+            'unique_id': f'model.shop.m{i}',
+            'resource_type': 'model',
+            'name': f'm{i}',
+            'package_name': 'shop',
+            'original_file_path': f'models/m{i}.sql',
+            'raw_code': 'select 1',
+            'relation_name': f'"wh"."main"."m{i}"',
+            'depends_on': {'nodes': [], 'macros': []},
+        }
+    today = {
+        'metadata': {'project_name': 'shop'},
+        'nodes': nodes,
+        'sources': {
+            f'source.shop.raw.t{j}': {'source_name': 'raw', 'name': f't{j}', 'package_name': 'shop'}
+            for j in range(sources)
+        },
+    }
+    project = dbt.read_project(root)
+    assert project is not None
+    timings = []
+    for _ in range(3):
+        started = cpu_seconds()
+        at = manifest_at(today, None, project, list).manifest
+        timings.append(cpu_seconds() - started)
+    assert at['nodes']['model.shop.m5']['depends_on']['nodes'] == [
+        'model.shop.m4',
+        'source.shop.raw.t35',
+        'source.shop.raw.t65',
+    ]
+    return min(timings)
+
+
+def test_the_manifest_at_a_commit_resolves_dependencies_in_linear_time(tmp_path: Path) -> None:
+    """The dependencies of the models a commit changed are resolved through an index of the
+    commit's relations and sources, so each ``ref()`` and ``source()`` costs the same however many
+    there are: eight times the models and sources take about eight times the CPU time, where
+    scanning every source for each call took about forty times. A ratio, not a time, so that a
+    slow or busy machine does not fail it; the time itself only has a loose bound."""
+    small = _changed_models(tmp_path / 'small', 1000, 1250)
+    large = _changed_models(tmp_path / 'large', 8000, 10000)
+    print(f'\n1,000 models: {small:.2f}s, 8,000 models: {large:.2f}s of CPU, {large / small:.1f} times')
+    assert large / small < 20, f'eight times the models took {large / small:.1f} times the CPU time'
+    assert large < 15, f'the manifest at the commit took {large:.1f}s of CPU'
+
+
+@pytest.mark.timing
+def test_composing_every_formula_grows_with_the_project(tmp_path: Path) -> None:
+    """Every column's formula composed by one explainer, at two sizes four times apart, in a
+    database whose name needs quotes, as .kodex/scripts/benchmark.py composes them. Every model
+    reads two models whose sources overlap, so each input is read through the model it comes from
+    and its formula renamed for it. Renaming the columns of the text already composed keeps the
+    cost in step with the project, where composing each such formula again as a tree took about
+    eight times as long for four times the models. A ratio, so that a slow machine does not fail
+    it; the fastest of alternating runs, so that a busy one does not either."""
+    from konstruct.analysis.explain import Explainer
+
+    graphs = []
+    for models in (100, 400):
+        root = tmp_path / str(models)
+        make_project(root, models=models, columns_per_model=20, database='wh-1')
+        graph = Project(root).build(run_dbt=False, warehouses=False).graph
+        graphs.append((graph, [n for n in graph.nodes.values() if n.kind == 'column']))
+
+    def compose(graph: Graph, columns: list[Node]) -> list[str | None]:
+        explainer = Explainer(graph, qualified=True)
+        return [explainer.composed_text(column) for column in columns]
+
+    small, large = best_of_both(lambda: compose(*graphs[0]), lambda: compose(*graphs[1]), runs=5)
+    texts = compose(*graphs[1])
+    assert sum(1 for t in texts if t is not None and '#(' in t) > len(texts) / 4
+    print(f'\n100 models: {small:.2f}s, 400 models: {large:.2f}s, {large / small:.1f} times')
+    assert large / small < 6, f'four times the models took {large / small:.1f} times as long'

@@ -29,7 +29,9 @@ import random
 import re
 import time
 from collections import Counter
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -255,10 +257,16 @@ class Candidate:
     default_schema: str | None
 
 
-def candidates(graph: Graph, root: Path) -> list[Candidate]:
+def candidates(
+    graph: Graph, root: Path, *, tick: Callable[[], object] | None = None, dialect: str = 'duckdb'
+) -> list[Candidate]:
     """Nodes whose defining SELECT Konstruct can rerun: dbt models from the manifest, and tables
-    built by a SQL file or an Airflow SQL task."""
+    built by a SQL file or an Airflow SQL task. ``tick`` is called before each relation, so that a
+    caller with a clock can stop the walk; a file is read and parsed once, whatever number of
+    relations it builds. A SQL file is read in ``dialect``, DuckDB's unless the caller says another."""
     found: list[Candidate] = []
+    texts: dict[Path, str] = {}
+    parsed: dict[str, list[Any]] = {}
     manifests: dict[str, dict[str, Any]] = {}
     for path in sorted(root.rglob('target/manifest.json')):
         if 'dbt_packages' in path.parts:
@@ -270,7 +278,12 @@ def candidates(graph: Graph, root: Path) -> list[Candidate]:
         manifests.update(
             {k: v for k, v in data.get('nodes', {}).items() if v.get('resource_type') == 'model'}
         )
+    # The names every SQL file's unqualified tables resolve to, which walk every relation: found
+    # once, when a table a SQL file builds first needs them.
+    resolved: tuple[str | None, str | None] | None = None
     for node in sorted(graph.relations(), key=lambda n: n.id):
+        if tick is not None:
+            tick()
         item = manifests.get(node.id)
         if item and item.get('compiled_code') and node.kind == 'model':
             found.append(Candidate(node, item['compiled_code'], item.get('database'), item.get('schema')))
@@ -280,11 +293,25 @@ def candidates(graph: Graph, root: Path) -> list[Candidate]:
         sql_file = defining_sql_file(graph, node, root)
         if sql_file is None:
             continue
-        query = query_for(sql_file.read_text(encoding='utf-8'), node.relation, graph)
+        resolved = resolved or defaults(graph)
+        if sql_file not in texts:
+            texts[sql_file] = sql_file.read_text(encoding='utf-8', errors='replace')
+        query = query_for(texts[sql_file], node.relation, graph, resolved, parsed, dialect)
         if query is not None:
-            catalog, schema = defaults(graph)
-            found.append(Candidate(node, query, catalog, schema))
+            found.append(Candidate(node, query, *resolved))
     return found
+
+
+def not_rerun(graph: Graph, owner: Node | None, column: Node) -> str:
+    """Why verify cannot rerun the SQL that builds ``column`` of ``owner``, a relation
+    :func:`candidates` does not find: a dbt model is rerun only from a compiled manifest."""
+    name = graph.label(owner) if owner is not None else column.id
+    if owner is not None and owner.kind == 'model':
+        return (
+            f'{name} is not built by SQL that verify can rerun: a dbt model needs a compiled manifest '
+            '(target/manifest.json), so run dbt compile or dbt build first'
+        )
+    return f'{name} is not built by SQL that verify can rerun (a dbt model or a SQL file)'
 
 
 def defaults(graph: Graph) -> tuple[str | None, str | None]:
@@ -309,24 +336,38 @@ def defining_sql_file(graph: Graph, node: Node, root: Path) -> Path | None:
     return None
 
 
-def query_for(text: str, relation: str, graph: Graph) -> str | None:
-    """The query of the statement in the SQL file ``text`` that builds ``relation``, if one does."""
+def query_for(
+    text: str,
+    relation: str,
+    graph: Graph,
+    resolved: tuple[str | None, str | None] | None = None,
+    parsed: dict[str, list[Any]] | None = None,
+    dialect: str = 'duckdb',
+) -> str | None:
+    """The query of the statement in the SQL file ``text`` that builds ``relation``, if one does;
+    ``resolved`` is the catalog and schema its unqualified names resolve to, :func:`defaults` of
+    ``graph`` when not given. ``parsed`` keeps the parse of each text, for a caller that asks of the
+    same file once for each relation it builds."""
     import sqlglot
     from sqlglot import exp
 
     from konstruct.core.sql import PARSE_ERRORS, strip_templating, table_key
 
-    catalog, schema = defaults(graph)
-    try:
-        statements = sqlglot.parse(strip_templating(text), dialect='duckdb')
-    except PARSE_ERRORS:
-        return None
+    catalog, schema = resolved or defaults(graph)
+    statements = parsed.get(text) if parsed is not None else None
+    if statements is None:
+        try:
+            statements = sqlglot.parse(strip_templating(text), dialect=dialect)
+        except PARSE_ERRORS:
+            return None
+        if parsed is not None:
+            parsed[text] = statements
     for statement in statements:
         if isinstance(statement, (exp.Create, exp.Insert)) and isinstance(statement.expression, exp.Query):
             this = statement.this
             table = this.this if isinstance(this, exp.Schema) else this
             if isinstance(table, exp.Table) and table_key(table, catalog, schema) == relation:
-                return statement.expression.sql(dialect='duckdb')
+                return statement.expression.sql(dialect=dialect)
     return None
 
 
@@ -436,15 +477,122 @@ def rewrite(
 
     result = tree.transform(replace)
     if write and write != dialect:
+        if write == 'duckdb':
+            result = integer_division(result)
         # A model whose translation sqlglot marks unsupported is skipped, not run with other semantics.
         return result.sql(dialect=write, unsupported_level=ErrorLevel.RAISE), seen
     return result.sql(dialect=dialect), seen
 
 
-def _run(con: Any, sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
-    cursor = con.execute(sql)
+def integer_division(tree: exp.Expr) -> exp.Expr:
+    """``tree`` with each division its dialect makes an integer division of two integers
+    (Postgres, Redshift, T-SQL, Trino, SQLite and others, which sqlglot marks typed) written as
+    DuckDB's ``//``, which divides the same way: an integer by an integer to an integer, truncated
+    towards zero, and any other numbers to a fraction, as DuckDB's ``/`` always does. A division
+    of what may be an interval keeps ``/``, which DuckDB's ``//`` does not take; one by zero gives
+    NULL where the dialect's does (SQLite)."""
+    from sqlglot import exp
+
+    for division in list(tree.find_all(exp.Div)):
+        if not division.args.get('typed') or _may_be_interval(division.left):
+            continue
+        right = division.right
+        if division.args.get('safe'):
+            right = exp.Nullif(this=right, expression=exp.Literal.number(0))
+        division.replace(exp.IntDiv(this=division.left, expression=right))
+    return tree
+
+
+_INTERVAL_FUNCTIONS = frozenset({'AGE', 'MAKE_INTERVAL', 'JUSTIFY_DAYS', 'JUSTIFY_HOURS', 'JUSTIFY_INTERVAL'})
+"""Functions that give an interval, by their name in the dialects that divide integers to an integer."""
+
+
+def _may_be_interval(node: exp.Expr) -> bool:
+    """Whether ``node`` may be an interval: one written as one, cast to one or given by a function
+    that makes one, a time minus a time, or a difference of two values neither of which is a
+    number (two timestamps, as far as the SQL says), or arithmetic, a function or a scalar
+    subquery of any of these. An interval the SQL does not show (a column) is found when the
+    query runs (:func:`_run`)."""
+    from sqlglot import exp
+
+    if isinstance(node, exp.Interval):
+        return True
+    if isinstance(node, exp.Paren):
+        return _may_be_interval(node.this)
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        return node.to.is_type(exp.DataType.Type.INTERVAL)
+    if isinstance(node, exp.Func):
+        # An aggregate or a coalesce of an interval is one too.
+        name = node.name if isinstance(node, exp.Anonymous) else node.sql_name()
+        return name.upper() in _INTERVAL_FUNCTIONS or any(
+            _may_be_interval(argument) for argument in node.iter_expressions()
+        )
+    if isinstance(node, exp.Subquery):
+        select = node.unnest()
+        return isinstance(select, exp.Select) and any(_may_be_interval(e) for e in select.expressions)
+    if isinstance(node, exp.Alias):
+        return _may_be_interval(node.this)
+    if isinstance(node, exp.Sub):
+        sides = (node.left, node.right)
+        return any(_may_be_interval(side) for side in sides) or not any(_number(side) for side in sides)
+    if isinstance(node, (exp.Add, exp.Mul, exp.Div, exp.IntDiv, exp.Neg)):
+        return any(_may_be_interval(child) for child in node.iter_expressions())
+    return False
+
+
+def _number(node: exp.Expr) -> bool:
+    """Whether ``node`` is a number by how it is written: a numeric literal, a cast to a number, or
+    arithmetic on one."""
+    from sqlglot import exp
+
+    if isinstance(node, (exp.Paren, exp.Neg)):
+        return _number(node.this)
+    if isinstance(node, exp.Literal):
+        return not node.is_string
+    if isinstance(node, (exp.Cast, exp.TryCast)):
+        return node.to.is_type(*exp.DataType.NUMERIC_TYPES)
+    if isinstance(node, (exp.Mul, exp.Div, exp.IntDiv, exp.Mod)):
+        return all(_number(child) for child in (node.left, node.right))
+    return False
+
+
+def _run(con: Any, sql: str, *, limit: int | None = None) -> tuple[list[str], list[tuple[Any, ...]]]:
+    """The output of ``sql``, its column names and rows; with ``limit``, at most one row more than
+    ``limit``, so an output too large to hold is known by its length and never read whole."""
+    # The warehouse is attached read-only, but a statement could DETACH it and ATTACH its file
+    # again with writes, which the sandbox allows: whatever built it, only one query that reads
+    # is ever run on the connection.
+    import duckdb
+
+    _read_only(sql)
+    try:
+        cursor = con.execute(sql)
+    except duckdb.BinderException as error:
+        # `//`, which a dialect's integer division is written as (:func:`integer_division`), on
+        # an interval the SQL did not show to be one: DuckDB divides an interval only with `/`.
+        if '//' not in str(error):
+            raise
+        cursor = con.execute(_slash(sql))
     names = [d[0].lower() for d in cursor.description]
-    return names, cursor.fetchall()
+    return names, cursor.fetchall() if limit is None else cursor.fetchmany(limit + 1)
+
+
+@lru_cache(maxsize=256)
+def _slash(sql: str) -> str:
+    """DuckDB ``sql`` with each ``//`` written as ``/``, which DuckDB also takes for an interval."""
+    from sqlglot import exp
+
+    tree = read_only_query(sql, 'duckdb')
+    for division in list(tree.find_all(exp.IntDiv)):
+        division.replace(exp.Div(this=division.left, expression=division.right))
+    return tree.sql(dialect='duckdb')
+
+
+@lru_cache(maxsize=256)
+def _read_only(sql: str) -> None:
+    """:func:`read_only_query` of DuckDB SQL, checked once for each text: verify runs one query
+    many times, once for each change it makes to an input."""
+    read_only_query(sql, 'duckdb')
 
 
 def _signature(rows: list[tuple[Any, ...]], index: int) -> Counter[str]:
@@ -582,11 +730,24 @@ class Engine:
         """Release the connection."""
 
 
-def _sandbox(con: Any) -> None:
+def _sandbox(con: Any, paths: Sequence[Path] | None = None) -> None:
     """Keep a model's SQL to the copies verify makes: no files, URLs or extensions it names, and no
-    setting the SQL could change back."""
-    for setting in ('autoinstall_known_extensions', 'autoload_known_extensions', 'enable_external_access'):
+    setting the SQL could change back. With ``paths``, the files DuckDB may still open (each with
+    its write-ahead log), before anything is attached, and the configuration stays unlocked for
+    :func:`_lock`; a warehouse file then cannot make DuckDB load an extension or read another file
+    while it is attached."""
+    for setting in ('autoinstall_known_extensions', 'autoload_known_extensions'):
         con.execute(f'SET {setting} = false')
+    if paths is not None:
+        allowed = [str(p) for path in paths for p in (path.resolve(), Path(f'{path.resolve()}.wal'))]
+        con.execute(f'SET allowed_paths = [{", ".join(_literal(p) for p in allowed)}]')
+    con.execute('SET enable_external_access = false')
+    if paths is None:
+        _lock(con)
+
+
+def _lock(con: Any) -> None:
+    """Lock the configuration, so the SQL run cannot change it back."""
     con.execute('SET lock_configuration = true')
 
 
@@ -602,6 +763,7 @@ class DuckDBEngine(Engine):
 
         self.label = str(warehouse)
         self.con = duckdb.connect()
+        _sandbox(self.con, [warehouse])
         self.con.execute(f'ATTACH {_literal(str(warehouse))} (READ_ONLY)')
         row = self.con.execute(
             'SELECT database_name FROM duckdb_databases() WHERE path = ?', [str(warehouse.resolve())]
@@ -609,15 +771,38 @@ class DuckDBEngine(Engine):
         self.database = (row[0] if row else warehouse.stem).lower()
         if memory_limit is not None:
             self.con.execute(f'SET memory_limit = {_literal(memory_limit)}')
-        _sandbox(self.con)
+        _lock(self.con)
 
     def start(self) -> None:
         self.con.execute('DROP SCHEMA IF EXISTS kp CASCADE')
         self.con.execute('CREATE SCHEMA kp')
 
-    def table(self, key: str) -> str:
+    def parts(self, key: str) -> list[str] | None:
+        """The catalog, schema and table of the relation ``key``, or None when it is not here.
+
+        A project that names no catalog has keys of a schema and a table, which are in the database
+        this engine reads. A key is only the parts joined by dots, so ``s.t`` is as well a table of
+        that name in ``main``: the key is taken as the one of these the database has, and refused
+        when it has both."""
         parts = key.split('.')
-        if len(parts) != 3 or parts[0] != self.database:
+        if len(parts) == 3:
+            return parts if parts[0] == self.database else None
+        if len(parts) != 2:
+            return None
+        found = [
+            candidate
+            for candidate in ([self.database, *parts], [self.database, 'main', key])
+            if self.con.execute(
+                'SELECT 1 FROM information_schema.tables WHERE lower(table_catalog) = ? '
+                'AND lower(table_schema) = ? AND lower(table_name) = ? LIMIT 1',
+                [c.lower() for c in candidate],
+            ).fetchone()
+        ]
+        return found[0] if len(found) == 1 else None
+
+    def table(self, key: str) -> str:
+        parts = self.parts(key)
+        if parts is None:
             raise LookupError(f'input {key} is not in the warehouse {self.database}')
         return '.'.join(quote(p) for p in parts)
 
@@ -1145,14 +1330,15 @@ def sampled_engine(connector: Any, graph: Graph | None = None) -> SampledEngine:
     return SampledEngine(source, f'{source.dialect} (sampled)', graph)
 
 
-def engine_for(warehouse: str | Path | Engine) -> Engine:
-    """A Postgres connection string or URL, a DuckDB file, or an engine already made."""
+def engine_for(warehouse: str | Path | Engine, *, memory_limit: str | None = None) -> Engine:
+    """A Postgres connection string or URL, a DuckDB file, or an engine already made.
+    ``memory_limit`` caps the memory of a DuckDB file's engine."""
     if isinstance(warehouse, Engine):
         return warehouse
     text = str(warehouse)
     if text.startswith(('postgres://', 'postgresql://')) or 'host=' in text or 'dbname=' in text:
         return PostgresEngine(text)
-    return DuckDBEngine(Path(text))
+    return DuckDBEngine(Path(text), memory_limit=memory_limit)
 
 
 def verify(

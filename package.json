@@ -11,23 +11,23 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && vite build --mode impact && vite build --mode explain && vite build --mode gate && vite build --mode conform",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "test": "vitest run",
     "format": "prettier --write viewer *.json *.ts *.js",
     "format:check": "prettier --check viewer *.json *.ts *.js"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
-    "@tsconfig/svelte": "^5.0.8",
-    "prettier": "^3.9.10",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
+    "@tsconfig/svelte": "^5.0.9",
+    "prettier": "^3.10.1",
     "prettier-plugin-organize-imports": "^4.3.0",
-    "prettier-plugin-svelte": "^4.1.1",
-    "svelte": "^5.57.3",
-    "svelte-check": "^4.7.8",
+    "prettier-plugin-svelte": "^4.2.0",
+    "svelte": "^5.60.0",
+    "svelte-check": "^4.7.9",
     "typescript": "^6.0.3",
-    "vite": "^8.3.7",
+    "vite": "^8.4.1",
     "vite-plugin-singlefile": "^2.3.4",
-    "vitest": "^5.1.0"
+    "vitest": "^5.1.2"
   }
 }

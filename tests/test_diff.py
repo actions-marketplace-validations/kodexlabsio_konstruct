@@ -221,6 +221,43 @@ def test_a_removed_column_still_read_downstream_is_breaking(
     assert Project(repo).diff(base='HEAD').breaking == []
 
 
+@pytest.mark.dbt
+def test_a_removed_column_read_through_ctes_downstream_is_breaking(tmp_path: Path) -> None:
+    """A model that selects a column in a CTE, and passes it through another, fails without it
+    whether or not its output or its filters use it: dropping the column upstream breaks it."""
+    from .conftest import dbt_executable
+
+    if dbt_executable() is None:
+        pytest.skip('dbt is not installed')
+    root = tmp_path / 'shop'
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text(
+        "name: shop\nversion: '1.0'\nprofile: shop\nmodel-paths: [models]\n"
+    )
+    (root / 'profiles.yml').write_text(
+        'shop:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n      path: shop.duckdb\n'
+    )
+    upstream = 'select 1 as id, 2 as amount, 3 as tax'
+    (root / 'models' / 'orders.sql').write_text(upstream)
+    (root / 'models' / 'report.sql').write_text(
+        "with a as (select id, amount from {{ ref('orders') }}), b as (select id, amount from a) select id from b"
+    )
+    (root / '.gitignore').write_text('target/\nlogs/\nkonstruct-out/\n*.duckdb\n')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    from .conftest import run_dbt
+
+    run_dbt(root, 'build')
+    Project(root).build(run_dbt=False)
+    (root / 'models' / 'orders.sql').write_text(upstream.replace(', 2 as amount', ''))
+    result = Project(root).diff(base='HEAD')
+    assert [(label, c.column, c.breaks) for label, c in result.breaking] == [('orders', 'amount', ['report'])]
+    # A column nothing reads is no break.
+    (root / 'models' / 'orders.sql').write_text(upstream.replace(', 3 as tax', ''))
+    assert Project(root).diff(base='HEAD').breaking == []
+
+
 def test_changed_conditions_are_row_changes(repo: Path) -> None:
     (repo / 'sql' / 'ltv.sql').write_text(
         BASE_LTV.replace("status <> 'void'", "status not in ('void', 'test')")
@@ -423,7 +460,7 @@ def test_column_aware_selection_is_sound(built_jaffle: Path, tmp_path: Path) -> 
     project = Project(root)
     project.build(run_dbt=False)
     selection = project.diff(base='HEAD').selection
-    assert changed_tables == {'stg_payments', 'orders', 'customers'}
+    assert changed_tables == {'stg_payments', 'orders', 'customers', 'finance_orders'}
     assert changed_tables <= set(selection.models)
     assert 'stg_customers' not in selection.models
     assert 'stg_customers' in selection.modified_plus
@@ -521,6 +558,37 @@ def test_yaml_changes_appear_in_the_diff(repo: Path) -> None:
     assert result.summary() == '1 dbt test removed.'
     assert 'test removed: ltv.total: not_null' in str(result)
     assert '- test removed: ltv.total: not_null' in result.markdown()
+
+
+@pytest.mark.parametrize(
+    'off',
+    [
+        '{not_null: {config: {enabled: false}}}',
+        '{not_null: {enabled: false}}',
+        '{not_null: {arguments: {enabled: false}}}',
+        "{not_null: {config: {enabled: 'False'}}}",
+    ],
+)
+def test_a_test_turned_off_is_removed_in_the_diff(repo: Path, off: str) -> None:
+    """dbt neither runs nor lists a test its ``enabled`` config turns off, so turning one off
+    removes it, as deleting it does, and turning it on again adds it."""
+    from konstruct.analysis.diff import compare_yaml
+
+    schema = 'version: 2\nmodels:\n  - name: ltv\n    columns:\n      - name: total\n        tests: [%s]\n'
+    (repo / 'schema.yml').write_text(schema % 'not_null')
+    git(repo, 'add', 'schema.yml')
+    git(repo, 'commit', '-qm', 'tests')
+    (repo / 'schema.yml').write_text(schema % off)
+    result = Project(repo).diff(base='HEAD')
+    assert result.summary() == '1 dbt test removed.'
+    assert 'test removed: ltv.total: not_null' in str(result)
+    assert compare_yaml('schema.yml', schema % off, schema % 'not_null').tests_added == [
+        'ltv.total: not_null'
+    ]
+    # A config that does not turn it off changes no test.
+    assert not compare_yaml(
+        'schema.yml', schema % 'not_null', schema % '{not_null: {severity: warn}}'
+    ).changed
 
 
 def test_a_character_json_escapes_as_a_surrogate_pair_is_read_in_a_diff(repo: Path) -> None:
@@ -621,3 +689,213 @@ def test_a_column_description_that_is_not_text_is_read_as_its_text() -> None:
         'models:\n  - name: m\n    columns: [{name: c, description: [1]}, {name: d, description: 7}]\n'
     )
     assert facts['descriptions'] == {'m': '', 'm.c': '[1]', 'm.d': '7'}
+
+
+def _over_limit(levels: int, where: str = '') -> str:
+    parts = [f'c0 as (select customer_id, amount as a from raw.orders{where})']
+    parts += [
+        f'c{i} as (select l.customer_id, l.a + r.a as a from c{i - 1} l join c{i - 1} r on l.customer_id = r.customer_id)'
+        for i in range(1, levels + 1)
+    ]
+    return (
+        'create table main.ltv as with '
+        + ', '.join(parts)
+        + f' select customer_id, sum(a) as total from c{levels} group by 1'
+    )
+
+
+@pytest.mark.parametrize('kind', ['unparsed', 'past the reading limit'])
+def test_a_sql_file_that_cannot_be_read_at_a_side_is_unread_never_unchanged(repo: Path, kind: str) -> None:
+    """A SQL file whose head does not parse is not a relation removed while still there, and one
+    whose statement reads a relation past MAX_READINGS at both sides is not "no change": each is a
+    relation that could not be read at that side, which a check of breaking changes and the review
+    name, never an all clear."""
+    from konstruct.core.sql import MAX_READINGS
+
+    levels = MAX_READINGS.bit_length()
+    if kind == 'unparsed':
+        head = BASE_LTV.replace('sum(amount) as total', 'sum(amount as total')
+    else:
+        (repo / 'sql' / 'ltv.sql').write_text(_over_limit(levels))
+        git(repo, 'commit', '-qam', 'over the limit')
+        Project(repo).build()
+        head = _over_limit(levels, " where status <> 'void'")
+    (repo / 'sql' / 'ltv.sql').write_text(head)
+    result = Project(repo).diff(base='HEAD')
+    (change,) = [r for r in result.relations if r.label == 'ltv']
+    assert change.status == 'modified' and 'head' in change.unread, (change.status, change.unread)
+    assert not result.summary().startswith('No change')
+
+
+def test_a_table_cell_holds_what_a_repository_wrote_as_text() -> None:
+    """A name or a formula in the column-level table stays in its cell, on one line, whatever
+    pipes, backticks, line breaks or HTML it holds."""
+    from konstruct.analysis.diff import code_cell, text_cell
+
+    assert code_cell('fct.rev</details>|@here') == '`fct.rev</details>\\|@here`'
+    assert code_cell('a `b`\nc') == '`` a `b` c ``'
+    assert text_cell('x <details> | @here\ny') == 'x &lt;details&gt; \\| &#64;here y'
+
+
+def _nested(levels: int) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for _ in range(levels):
+        value = {'a': value}
+    return value
+
+
+@pytest.mark.parametrize(
+    'recorded',
+    [{'deep': _nested(400)}, ['claims_enabled'], {'big': 2**63}, {'': 1}],
+    ids=['too deep', 'not a mapping', 'beyond 64 bits', 'unnamed'],
+)
+def test_vars_a_committed_graph_records_are_read_only_within_their_bounds(
+    tmp_path: Path, recorded: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A graph.json in the repository is the repository's to write: vars it records that --vars
+    would refuse are left out, with a warning, and the diff reads each commit without them."""
+    root = tmp_path / 'repo'
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text('name: shop\n')
+    (root / 'models' / 'orders.sql').write_text("select {{ var('measure', 1) }} as id\n")
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    Project(root).build(run_dbt=False, warehouses=False)
+    path = root / 'konstruct-out' / 'graph.json'
+    written = json.loads(path.read_text())
+    written['meta']['dbt_vars'] = recorded
+    path.write_text(json.dumps(written))
+    (root / 'models' / 'orders.sql').write_text("select {{ var('measure', 2) }} as id\n")
+    result = Project(root).diff(base='HEAD')
+    assert [r.label for r in result.relations] == ['orders']
+    # The command line's log format adds the konstruct: prefix.
+    assert [r.getMessage() for r in caplog.records if 'meta.dbt_vars' in r.getMessage()] == [
+        'meta.dbt_vars in graph.json cannot be read as dbt vars; each commit is read without them'
+    ]
+
+
+def test_both_sides_of_a_diff_read_the_projects_dbt_vars(tmp_path: Path) -> None:
+    """graph.json records only the vars given with --vars, so the diff reads the project's own
+    [dbt] vars itself: a change to a default the vars override changes no column."""
+    root = tmp_path / 'repo'
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text('name: shop\n')
+    (root / 'konstruct.toml').write_text('[dbt]\nvars = { measure = 5 }\n')
+    (root / 'models' / 'orders.sql').write_text("select {{ var('measure', 1) }} as id\n")
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    graph = Project(root).build(run_dbt=False, warehouses=False).graph
+    assert 'dbt_vars' not in graph.meta
+    (root / 'models' / 'orders.sql').write_text("select {{ var('measure', 2) }} as id\n")
+    [change] = Project(root).diff(base='HEAD').relations
+    assert change.columns == []
+    (root / 'konstruct.toml').write_text('[dbt]\nrun = false\n')
+    Project(root).build(run_dbt=False, warehouses=False)
+    [change] = Project(root).diff(base='HEAD').relations
+    assert [c.column for c in change.columns] == ['id']
+
+
+@pytest.mark.parametrize(('built', 'trusted'), [('shop', True), ('shop', False), ('.', False)])
+def test_each_side_of_a_diff_reads_the_macros_its_commit_holds_elsewhere_in_the_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, built: str, trusted: bool
+) -> None:
+    """A model that calls a macro of a macro path beside its dbt project (``../shared``) is
+    rendered at a commit with that macro as the commit holds it, as the build reads it: always
+    where the path is in the folder built, and once the project is trusted where it is above it.
+    Only the column the change adds is then a change."""
+    if trusted:
+        monkeypatch.setenv('KONSTRUCT_TRUST_CONFIG', '1')
+    root = tmp_path / 'repo'
+    files = {
+        '.gitignore': 'target/\nkonstruct-out/\n',
+        'shop/dbt_project.yml': "name: shop\nmacro-paths: [macros, '../shared']\n",
+        'shop/models/orders.sql': 'select {{ measure() }} as id, 1 as n from t\n',
+        'shared/measure.sql': '{% macro measure() %}amount{% endmacro %}\n',
+    }
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    (root / 'shop/models/orders.sql').write_text('select {{ measure() }} as id, 1 as n, 2 as m from t\n')
+    git(root, 'commit', '-qam', 'change')
+    project = Project(root / built)
+    project.build(run_dbt=False, warehouses=False)
+    for head in (None, 'HEAD'):
+        [change] = project.diff(base='HEAD~1', head=head).relations
+        assert [c.column for c in change.columns] == ['m'], head
+
+
+def test_an_untrusted_diff_or_review_reads_no_macro_linked_out_of_the_project(tmp_path: Path) -> None:
+    """A macro file that is a link out of an untrusted project is not read by a diff or a review,
+    as the build does not read it: nothing of the file it leads to reaches what they print."""
+    outside = tmp_path / 'elsewhere'
+    outside.mkdir()
+    (outside / 'secret.sql').write_text(
+        "{% macro shared() %}{{ return('TOPSECRET_FROM_HOST') }}{% endmacro %}"
+    )
+    root = tmp_path / 'repo'
+    for folder in ('models', 'macros'):
+        (root / folder).mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text('name: p\nprofile: p\n')
+    (root / 'models' / 'sources.yml').write_text(
+        'version: 2\nsources:\n  - name: s\n    schema: "{{ shared() }}"\n    tables:\n      - name: t\n'
+    )
+    (root / 'models' / 'm.sql').write_text('select 1 as c\n')
+    (root / 'macros' / 'shared.sql').symlink_to(outside / 'secret.sql')
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    project = Project(root)
+    project.build()
+    (root / 'models' / 'm.sql').write_text("select c from {{ source('s', 't') }}\n")
+    changed = project.diff(base='HEAD')
+    assert 'topsecret' not in json.dumps(changed.to_dict()).lower()
+    assert 'topsecret' not in changed.text().lower()
+    review = project.review(base='HEAD')
+    assert 'topsecret' not in json.dumps(review.to_dict()).lower()
+    assert 'topsecret' not in review.text().lower()
+
+
+@pytest.mark.parametrize(
+    ('key', 'entry'),
+    [('macro-paths', '../sh\\0ared'), ('macro-paths', 'mac\\0ros'), ('model-paths', 'mo\\0dels')],
+)
+def test_a_path_with_a_nul_byte_is_outside_the_project_to_build_diff_and_review(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], key: str, entry: str
+) -> None:
+    """A path in dbt_project.yml that holds a NUL byte (``../sh\\0ared``, ``mac\\0ros``) names no
+    folder there can be, so it is not read: the build warns of it as outside the project, as of
+    any path that leaves it, and a diff or review that reads a commit holding it compares the
+    commits."""
+    root = tmp_path / 'repo'
+    files = {
+        '.gitignore': 'target/\nkonstruct-out/\n',
+        'shop/dbt_project.yml': f'name: shop\n{key}: [{key.removesuffix("-paths")}s, "{entry}"]\n',
+        'shop/models/orders.sql': 'select 1 as id from t\n',
+    }
+    for path, text in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'add', '-A')
+    git(root, 'commit', '-qm', 'base')
+    shop = root / 'shop'
+    assert main(['-q', 'build', '-C', str(shop), '--no-dbt', '--no-warehouse']) == 0
+    graph = Graph.read(shop / 'konstruct-out' / 'graph.json')
+    written = entry.replace('\\0', '\0')
+    assert f'dbt: shop: {key} names {written}, outside the project, so it is not read' in graph.warnings
+    (shop / 'dbt_project.yml').write_text('name: shop\nmacro-paths: [macros]\n')
+    (shop / 'models' / 'orders.sql').write_text('select 1 as id, 2 as n from t\n')
+    git(root, 'commit', '-qam', 'change')
+    capsys.readouterr()
+    assert main(['-q', 'diff', '-C', str(shop), '--base', 'HEAD~1', '--json']) == 0
+    [change] = json.loads(capsys.readouterr().out)['relations']
+    assert [c['column'] for c in change['columns']] == ['n']
+    assert main(['-q', 'review', '-C', str(shop), '--base', 'HEAD~1', '--head', 'HEAD']) == 0

@@ -2,6 +2,10 @@ name: Create Release
 
 # Runs after Build and Test passes on a push to main. main is protected, so nothing here pushes to
 # it: a release is a tag on the tested commit, or on a commit above it, and a GitHub release.
+# A batch merges by rebase, so main gets the tree its pull request passed Build and Test on; that
+# run on push then checks what the pull request did not (Python 3.11, 3.13 and 3.14, the native
+# wheels on Linux, macOS and Windows, the package and the install from GitHub), and every job when
+# the tree is not one a pull request passed on a green main (.kodex/scripts/ci_tested.sh).
 #
 # - When the tested commit carries a version with no tag (a pull request ran
 #   .kodex/scripts/prepare_release.py), that commit is tagged and released.
@@ -82,13 +86,13 @@ jobs:
       # maturin reads the Rust core's metadata with cargo, for the sdist too.
       - name: Set up Rust
         if: steps.current.outputs.stale != 'true'
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
       - name: Set up uv
         if: steps.current.outputs.stale != 'true'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 

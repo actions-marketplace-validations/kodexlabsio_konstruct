@@ -135,7 +135,9 @@ GOLDEN = {
     'FLOOR(t.a)': '[a] rounded down to a whole number',
     'LOWER(t.email)': '[email] in lower case',
     'LENGTH(t.name)': 'the length of [name]',
-    'CAST(t.a AS DECIMAL(10, 2))': '[a] converted to DECIMAL(10, 2)',
+    'CAST(t.a AS DECIMAL(10, 2))': '[a] as a number with 2 decimal places',
+    'CAST(t.a AS DOUBLE) / t.b': '([a] as a number) divided by [b]',
+    'CAST(t.a AS VARCHAR)': '[a] as text',
     'TRY_CAST(t.a AS INT)': '[a] converted to INT, or no value where it cannot be',
     "DATE_TRUNC('month', t.d)": 'the start of the month of [d]',
     'EXTRACT(year FROM t.d)': 'the year of [d]',
@@ -259,8 +261,11 @@ def _tree(rng: random.Random, depth: int) -> exp.Expr:
 def _shape(node: exp.Expr) -> str:
     """A formula's structure, with the differences that change nothing taken out: brackets, NOT of
     a comparison and its opposite, a simple CASE and its searched form, IF and CASE, an
-    identifier's quotes and arguments that only say how a dialect printed it."""
+    identifier's quotes and arguments that only say how a dialect printed it, and which
+    floating-point type a dialect names (SQL Server's FLOAT is PostgreSQL's DOUBLE PRECISION)."""
     node = bare(node)
+    if isinstance(node, exp.DataType) and node.is_type(exp.DType.FLOAT):
+        return _shape(exp.DataType.build('DOUBLE'))
     if isinstance(node, exp.Not):
         inner = bare(node.this)
         if isinstance(inner, exp.Not):
@@ -345,6 +350,26 @@ def test_formulas_that_differ_read_differently(dialect: str, one: str, other: st
         return Wording(dialect, names).sentence(tree)
 
     assert read(one) != read(other)
+
+
+def test_a_modulo_with_no_value_for_a_zero_divisor_says_so() -> None:
+    """Where a dialect gives no value for ``x % 0`` (MySQL, SQLite, Spark), the sentence says so,
+    as it does for ``x / 0``: otherwise one modulo read in two dialects would be one sentence for
+    two formulas."""
+    a, b = exp.column('a', 't'), exp.column('b', 't')
+    names = Names(column_keys([a, b]))
+    safe = exp.Mod(this=a.copy(), expression=b.copy(), safe=True)
+    assert Wording('mysql', names).sentence(safe) == '[a] modulo [b], with no value where [b] is 0'
+    assert Wording('duckdb', names).sentence(exp.Mod(this=a, expression=b)) == '[a] modulo [b]'
+    nested = exp.Add(this=safe, expression=exp.Literal.number(1))
+    assert Wording('mysql', names).sentence(nested) == '([a] modulo [b], with no value where [b] is 0) plus 1'
+    # As each dialect reads it (sqlglot 30.31 and later).
+    assert (
+        worded('a % b', 'mysql')
+        == worded('MOD(a, b)', 'spark')
+        == '[a] modulo [b], with no value where [b] is 0'
+    )
+    assert worded('a % b', 'duckdb') == worded('MOD(a, b)', 'postgres') == '[a] modulo [b]'
 
 
 def test_postgres_and_duckdb_division_read_differently() -> None:
@@ -872,7 +897,7 @@ def test_a_join_named_for_its_reading_has_a_wording(
     ],
 )
 def test_a_reading_of_a_relation_is_named_in_words(name: str, wording: str) -> None:
-    from konstruct.analysis.english import reading_words
+    from konstruct.analysis.explain import reading_words
 
     assert reading_words(name) == wording
 

@@ -13,6 +13,7 @@ import datetime
 import enum
 import importlib
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -376,7 +377,7 @@ def test_the_plugins_command_lists_each_plugin(
     assert f'  {"packs":<10} {"pipelines":<24} API {PACKS}' in out
     assert 'konstruct-absent: enabled in konstruct.toml, but not installed' in out
     assert (
-        'Built in: inputs looker; exports openlineage, mermaid, dot, csv, ossie, owl, semantic-view, metric-view;'
+        'Built in: inputs alteryx, informatica, looker; exports openlineage, mermaid, dot, csv, ossie, owl, semantic-view, metric-view, odcs;'
         in out
     )
     assert main(['plugins', '-C', str(root), '--json']) == 0
@@ -585,6 +586,8 @@ def test_names_that_clash_are_refused(misbehaving: Path, tmp_path: Path) -> None
         tmp_path,
         {
             'konstruct.inputs': {
+                'alteryx': 'misbehaving:EVERYWHERE',
+                'informatica': 'misbehaving:EVERYWHERE',
                 'looker': 'misbehaving:EVERYWHERE',
                 'table': 'misbehaving:EVERYWHERE',
                 'things': 'misbehaving:EVERYWHERE',
@@ -600,6 +603,16 @@ def test_names_that_clash_are_refused(misbehaving: Path, tmp_path: Path) -> None
             'Bad',
             'konstruct-misbehaving',
         ): "refused: the name 'Bad' must be lower case letters, digits, - and _",
+        (
+            'inputs',
+            'alteryx',
+            'konstruct-misbehaving',
+        ): "refused: Konstruct has its own input named 'alteryx'",
+        (
+            'inputs',
+            'informatica',
+            'konstruct-misbehaving',
+        ): "refused: Konstruct has its own input named 'informatica'",
         ('inputs', 'looker', 'konstruct-misbehaving'): "refused: Konstruct has its own input named 'looker'",
         ('inputs', 'table', 'konstruct-misbehaving'): "refused: Konstruct reserves the input name 'table'",
         (
@@ -615,7 +628,7 @@ def test_names_that_clash_are_refused(misbehaving: Path, tmp_path: Path) -> None
         ('exports', 'csv', 'konstruct-misbehaving'): "refused: Konstruct has its own export named 'csv'",
     }
     graph = build(root)
-    assert len(graph.warnings) == 5 and not [n for n in graph.nodes if n.startswith('things.')]
+    assert len(graph.warnings) == 7 and not [n for n in graph.nodes if n.startswith('things.')]
 
 
 def test_an_input_with_no_patterns_reads_its_own_settings(misbehaving: Path, tmp_path: Path) -> None:
@@ -663,7 +676,7 @@ def test_export_formats_from_plugins(
     assert 'raised RuntimeError: no export today' in capsys.readouterr().err
     with pytest.raises(
         ExportError,
-        match="unknown export format 'nope'; choose from openlineage, mermaid, dot, csv, ossie, owl, semantic-view, metric-view, bytes, fails, nodes",
+        match="unknown export format 'nope'; choose from openlineage, mermaid, dot, csv, ossie, owl, semantic-view, metric-view, odcs, bytes, fails, nodes",
     ):
         Project(root).export('nope')
     # A format no installed distribution provides is a usage error, as before.
@@ -1717,6 +1730,21 @@ def test_the_attribute_scan_sees_each_way_code_reads_an_attribute() -> None:
     }
 
 
+def _rust_attribute_reads(source: str) -> set[str]:
+    """Every attribute name the Rust core reads from a node's or an edge's ``attrs``: the name
+    given to ``attr_get``, ``get_or``, ``attr`` or ``listed``, and those listed as ``attributes`` of the
+    result classes."""
+
+    names = set(re.findall(r'\b(?:attr_get|get_or)\([^,()]+,\s*"(\w+)"', source))
+    names |= set(re.findall(r'\b(?:attr|listed)\("(\w+)"\)', source))
+    # A binding that reads a node's attrs dict through Python's own mapping: attrs.get("name").
+    names |= set(re.findall(r'\battrs\.call_method1\("get",\s*\("(\w+)",\)\)', source))
+    listed = re.search(r'attributes:\s*\[([^\]]*)\]', source)
+    if listed is not None:
+        names |= set(re.findall(r'"(\w+)"', listed.group(1)))
+    return names
+
+
 def test_attributes_konstruct_reads_are_reserved() -> None:
     """Every attribute name Konstruct reads from a node or an edge, in the package or the viewer,
     is one a plugin may not set, bar the few a plugin sets with the meaning Konstruct gives them:
@@ -1734,6 +1762,10 @@ def test_attributes_konstruct_reads_are_reserved() -> None:
     for path in (ROOT / 'konstruct').rglob('*.py'):
         if path.parent.name != 'plugins':
             read |= _python_attribute_reads(path.read_text())
+    # The questions over a graph are answered by the core, which reads attributes in Rust.
+    read |= _rust_attribute_reads((ROOT / 'src' / 'model' / 'graph' / 'query.rs').read_text())
+    # The seeds a build loads are read by the core, which takes their delimiter and column types.
+    read |= _rust_attribute_reads((ROOT / 'src' / 'seedfiles' / 'python.rs').read_text())
     viewer = {
         path: _viewer_attribute_reads(path.read_text())
         for path in [*(ROOT / 'viewer' / 'src').rglob('*.ts'), *(ROOT / 'viewer' / 'src').rglob('*.svelte')]
@@ -1860,13 +1892,31 @@ def test_tool_listings_a_plugin_gets_wrong_leave_the_rest_served(
 
     tools = anyio.run(names)
     assert [t for t in tools if '_' in t] == [
+        'redefine_plan',
         'check_sql',
+        'verify_answer',
+        'crew_ask',
+        'crew_memory',
         'check_history',
+        'benchmark_metric',
         'compile_metric',
+        'heal_plan',
         'release_notes',
         'mutation_test',
+        'why_moved',
         'definition_effect',
         'lock_check',
+        'prove_metric',
+        'audit_proof',
+        'assure_run',
+        'assure_verify',
+        'diligence_pack',
+        'diligence_verify',
+        'pledge_check',
+        'pledge_verify',
+        'attest_build',
+        'attest_verify',
+        'contract_check',
         'a_b_c',
         'list_terms',
         'list_x',
@@ -1950,7 +2000,7 @@ def test_counts_whose_joined_names_clash_keep_the_first(
     ]
 
 
-# Values orjson writes but graph.json cannot hold as given: each is refused, in nodes and edges.
+# Values the JSON encoder writes but graph.json cannot hold as given: each is refused, in nodes and edges.
 
 
 @dataclasses.dataclass

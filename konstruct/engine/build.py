@@ -2,30 +2,43 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
+import inspect
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from konstruct import __version__
+from konstruct._core import TrackedFiles, data_file_columns, files_under, folder_files
 from konstruct._core import file_identity as identity
-from konstruct._core import files_under, folder_files
 from konstruct.core import jsonio
 from konstruct.core.graph import RELATION_KINDS, Edge, Graph, Node, relation_key
 from konstruct.core.sql import (
+    LINEAGE_FAILED,
     PARSE_ERRORS,
     PARTIAL_COLUMNS,
     PLACEHOLDER,
+    STAR_UNKNOWN,
+    UNNAMED,
+    UNPARSED,
+    UNRESOLVED,
     StatementLineage,
     analyse,
     dialect_for,
+    files_read,
+    is_local_path,
+    plain_read,
     relations_named,
     strip_templating,
 )
@@ -35,44 +48,81 @@ from konstruct.engine.config import (
     Found,
     UntrustedConfig,
     dbt_projects,
+    discover_adf_files,
+    discover_bundle_files,
     discover_dag_files,
     discover_dagster_files,
     discover_definitions_files,
+    discover_glossary_files,
     discover_input_files,
     discover_ossie_files,
     discover_powerbi_files,
     discover_spark_files,
     discover_sql_files,
+    discover_ssis_files,
     discover_warehouses,
     how_found,
     load_config,
     repository_profiles,
+    within,
 )
+from konstruct.engine.snapshot import LFS_POINTER
 from konstruct.engine.watch import seen_files, watched_files
 from konstruct.inputs import airflow, dagster, dbt
+from konstruct.inputs.dialect import Choice, Inference, adapter_for, infer, profile_type, unread_adapter
 from konstruct.inputs.warehouse import MissingDriver, RelationMeta
 from konstruct.plugins.api import briefly, json_problem, one_line
 from konstruct.plugins.registry import Plugin, PluginError, Plugins, describe
 from konstruct.semantics import definitions
 
 if TYPE_CHECKING:
+    from sqlglot import exp
+
+    from konstruct.analysis.findings import TopFindings
+    from konstruct.inputs.packages import Budget, Fetched
     from konstruct.plugins.api import Endpoint, Fragment, PluginEdge
 
 log = logging.getLogger(__name__)
 progress = logging.getLogger('konstruct.progress')
 """Counts within a stage (``12 of 40 models``), for the CLI's spinner; quieter than ``log``."""
 
-CACHE_VERSION = 1
+CACHE_VERSION = 7
+SNIFF_BYTES = 4096
+
+
+def accepts_head(sniff: object) -> bool:
+    """Whether ``sniff`` can be called with the first bytes of a file and nothing else."""
+    if not callable(sniff):
+        return False
+    try:
+        inspect.signature(sniff).bind(b'')
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+"""How much of a file an input's ``sniff`` is given."""
+
+MAX_PIPELINE_BYTES = 64 << 20
+"""The largest Data Factory or SSIS file read."""
 
 BUILTIN_COUNTS = frozenset(
     {
-        'airflow_dags', 'dagster_assets', 'dagster_ops', 'dbt_models', 'dbt_projects', 'definitions',
-        'fivetran_source_tables', 'landed_tables', 'loader_source_tables', 'ontology_pack_terms', 'ossie_metrics',
-        'powerbi_tables', 'spark_jobs', 'spark_statements', 'sql_files', 'warehouses',
+        'adf_activities', 'adf_pipelines', 'airflow_dags', 'dagster_assets', 'dagster_ops', 'dbt_models', 'dbt_projects', 'definitions',
+        'fivetran_source_tables', 'glossary_terms', 'landed_tables', 'loader_source_tables', 'ontology_pack_terms', 'ossie_metrics',
+        'powerbi_tables', 'semantic_layer_terms', 'spark_bundles', 'spark_jobs', 'spark_statements', 'sql_files',
+        'ssis_packages', 'ssis_tasks', 'warehouses',
     }
 )  # fmt: skip
 """The counts the build itself gives in :attr:`BuildResult.inputs`, which an input's counts
 (``<input>_<key>``) may not take, whether or not this build gives them."""
+
+
+def _decode_xml_or_json(content: bytes) -> str:
+    """Text of a file that may be UTF-16, as SQL Server Data Tools saves packages, by its byte order mark."""
+    if content[:2] in (b'\xff\xfe', b'\xfe\xff'):
+        return content.decode('utf-16', errors='replace')
+    return content.decode('utf-8-sig', errors='replace')
 
 
 def _small_file(path: Path, limit: int) -> bool:
@@ -159,6 +209,9 @@ class BuildResult:
     """Analyses computed afresh."""
     inputs: dict[str, int] = field(default_factory=dict)
     """Counts of what was read, such as dbt projects, warehouses, DAGs and terms."""
+    findings: TopFindings | None = None
+    """The findings REPORT.md opens with and ``konstruct build`` ends with; None when the build
+    writes no REPORT.md."""
 
 
 class RelationIndex:
@@ -199,6 +252,8 @@ class _Shape:
     held: dict[str, set[str]]
     readings: dict[str, str | None]
     aggregates: set[str] = field(default_factory=set)
+    shaped: dict[str, set[str]] = field(default_factory=dict)
+    """For each column, the filters that shape its rows in any of the statements."""
     # Where each statement reads the relations it reads, as every statement writes some rows: a
     # relation read on the nullable side of an outer join or before a window or LIMIT in one
     # statement is read there, and one a star passes on whole in one passes on every column but
@@ -207,6 +262,12 @@ class _Shape:
     nullable: dict[str, str] = field(default_factory=dict)
     read_before: dict[str, list[str]] = field(default_factory=dict)
     star_reads: dict[str, list[str]] = field(default_factory=dict)
+    keyed_joins: list[dict[str, Any]] = field(default_factory=list)
+    """The left joins that keep every row once (``StatementLineage.keyed_joins``), with the
+    conditions by text: those of a relation one statement writes alone, as another statement's
+    rows are not joined so."""
+    makes_rows: bool = False
+    """Whether a statement selects a set-returning function (``StatementLineage.makes_rows``)."""
 
     def read(self, statement: StatementLineage) -> None:
         for key, side in statement.nullable.items():
@@ -231,20 +292,44 @@ class Builder:
             'root': str(config.root),
             'generated_at': datetime.now(UTC).isoformat(timespec='seconds'),
         }
+        if config.repository is not None:
+            self.graph.meta['repository'] = config.repository
         self.cache = cache if cache is not None else Cache(config.out_dir / 'cache.json', enabled=update)
         self.vocabulary_files: set[str] = set()
+        self.glossary_files: set[str] = set()
+        self.glossary_uses: dict[str, list[str]] = {}
         self.workers = _Workers()
         self.index = RelationIndex(self.graph)
         self.dialect: str | None = config.dialect
+        # Where the dialect came from, once something names one.
+        self.dialect_choice: Choice | None = (
+            Choice(config.dialect, 'option' if config.options.get('dialect') else 'configuration')
+            if config.dialect
+            else None
+        )
+        # The dialect of the first warehouse connected to, which comes before a dbt profile's.
+        self.warehouse_dialect: str | None = None
+        # The adapter the repository's files name, read once a project needs it (see inferred).
+        self.inference: Inference | None = config.inferred
         self.default_catalog = config.default_catalog
         self.default_schema = config.default_schema
         self.inputs: dict[str, int] = {}
         # One entry per input, for the build summary and `konstruct status`.
         self.sources: list[dict[str, str]] = []
+        # The tables each Spark file writes, by its path, so a bundle's tasks can be tied to them.
+        self.spark_writes: dict[str, list[str]] = {}
+        self.spark_found: list[Path] | None = None
         # The inputs the build reads, files or directories, relative to the root; and each file in
         # them as the build found it just before reading it (konstruct._core.file_identity).
         self.watched: set[str] = set()
         self.seen: dict[str, list[int]] = {}
+        # The links in a watched folder that an untrusted project leaves out, as they lead outside
+        # it: what changed_inputs does not count as new while they still do. The first in order of
+        # as many as the files it may note are recorded, so graph.json stays as small and the same
+        # from one build to the next; one past that is reported as changed.
+        self.left_out: set[str] = set()
+        # Whether an untrusted project had more files to note than it may (see _seen).
+        self.watch_full = False
         # The files beside each file read with its extension, by its folder (relative to the root),
         # extension and the rule discovery found it by: a digest of the folder's files with that
         # extension (konstruct._core.folder_files), and each name with a digest of it as it was
@@ -258,6 +343,8 @@ class Builder:
         self.plugins = Plugins.for_config(config)
         # Connections the repository's own configuration names but the user has not trusted.
         self.untrusted: list[str] = []
+        # What fetching dbt packages may still take, shared by every dbt project of the build.
+        self.package_budget: Budget | None = None
         # Relations a loader configuration file says that loader lands.
         self.declared: dict[str, str] = {}
         # The relations whose columns a dbt catalog or the SQL that writes them lists in full (the
@@ -265,6 +352,11 @@ class Builder:
         self.complete: set[str] = set()
         # What the statements that wrote each relation so far hold, by the relation's id.
         self.written: dict[str, _Shape] = {}
+        # The files each dbt model reads by a literal path, by its node id (see files_read).
+        self.model_files: dict[str, dict[str, dict[str, Any]]] = {}
+        # The files git tracks, listed once (see tracked).
+        self._tracked: TrackedFiles | None = None
+        self._shipped: dict[tuple[Any, ...], tuple[str, list[tuple[str, str]]] | None] = {}
 
     # Shared helpers
 
@@ -281,13 +373,26 @@ class Builder:
         of :func:`konstruct._core.file_identity` only, as the build may not read them. A new one, or
         one no longer as found, is judged by the same rule, so a file there that becomes an input
         counts as a change.
-        Files the build is told where to find (dbt's artefacts, profiles) have no such rule."""
+        Files the build is told where to find (dbt's artefacts, profiles) have no such rule.
+
+        While the project is untrusted, a path that leads outside it (through a symbolic link, or
+        named outright) is not watched: walking it would record the names, sizes and times of
+        files elsewhere on the machine in graph.json. A trusted project watches the files outside
+        it that it reads, such as a package installed as a link. Nor, in a folder that is watched,
+        is a file that is a link leading outside the project: it is recorded as left out, so
+        that :func:`changed_inputs` does not take it for a new file."""
+        root = None if self.config.trusted else self.config.root.resolve()
         for path in paths:
+            if root is not None and not within(path, root):
+                continue
             if path.is_dir():
                 name = self.rel_path(path)
                 self.watched.add(name)
                 for relative, found_file in files_under(path):
-                    self._seen(str(Path(name) / relative), found_file)
+                    if root is None or within(path / relative, root):
+                        self._seen(str(Path(name) / relative), found_file)
+                    else:
+                        self.left_out.add(str(Path(name) / relative))
                 continue
             self.watch_read(path, identity(path))
             folder = path.parent
@@ -315,13 +420,26 @@ class Builder:
         discovery or the configuration read before the build could watch it."""
         if found is not None:
             name = self.rel_path(path)
-            self.watched.add(name)
-            self._seen(name, found)
+            if self._seen(name, found):
+                self.watched.add(name)
 
-    def _seen(self, name: str, found: list[int] | None) -> None:
-        # Regular files only: a directory's entries are its own, a FIFO or a device is no input.
-        if found is not None:
-            self.seen.setdefault(name, found)
+    def _seen(self, name: str, found: list[int] | None) -> bool:
+        """Note a file as it was found, unless it is not a regular file (a directory's entries
+        are its own, a FIFO or a device is no input) or an untrusted project has as many noted
+        as it may (:data:`MAX_WATCHED`); whether it is noted."""
+        if found is None:
+            return False
+        if name not in self.seen:
+            if len(self.seen) >= MAX_WATCHED and not self.config.trusted:
+                if not self.watch_full:
+                    self.watch_full = True
+                    self.graph.warn(
+                        f'the build watches at most {MAX_WATCHED:,} files of an untrusted project for '
+                        'changes, so a change to any other does not mark the graph out of date'
+                    )
+                return False
+            self.seen[name] = found
+        return True
 
     def rel_path(self, path: Path | str) -> str:
         return os.path.relpath(Path(path).resolve(), self.config.root)
@@ -349,6 +467,155 @@ class Builder:
         )
         self.index.add(node)
         return node
+
+    def file(self, key: str, read: Mapping[str, Any], origin: str | None = None) -> Node:
+        """The node for the files a table function reads by a literal path (``read`` is what
+        :func:`konstruct.core.sql.files_as_relations` found of them). Its columns are those of the
+        first file the path matches where the repository holds one, a tracked Parquet or CSV file
+        reached without a link, and so all the files have; otherwise they are the columns queries
+        read. Only a read that leaves the columns those of that file gives them to the node, as
+        reads of one path may differ in the names, the header or the columns they add, and a call's
+        own list of columns is its own."""
+        node = self.graph.node_for_relation(key)
+        if node is not None and node.kind == 'file':
+            if origin and origin not in node.origins:
+                node.origins.append(origin)
+        else:
+            paths = list(read.get('paths') or [])
+            node = self.graph.add_node(
+                Node(
+                    id=key,
+                    kind='file',
+                    name=', '.join(paths),
+                    relation=key,
+                    origins=[origin] if origin else [],
+                    attrs={'format': read.get('format'), 'paths': paths},
+                )
+            )
+            self.index.add(node)
+        if not node.attrs.get('columns_from') and plain_read(read):
+            shipped = self.shipped_columns(read)
+            if shipped is not None:
+                path, columns = shipped
+                node.attrs['columns_from'] = path
+                for name, dtype in columns:
+                    column = self.graph.column(node.id, name)
+                    if column is None:
+                        self.graph.add_column(node, name, data_type=dtype or None, origin=origin)
+                    else:
+                        column.attrs.pop('inferred', None)
+                        column.data_type = column.data_type or dtype or None
+                self.complete.add(node.id)
+        return node
+
+    def tracked(self) -> TrackedFiles:
+        """The files the repository holds, made once: for a build of a commit's files, those
+        (``Config.tracked``), else what git lists under the repository's root as tracked (its
+        index, so a file added and not yet committed counts), as paths from it. A file the
+        repository does not hold is the workspace's own (a credential the CI wrote, a build's
+        output), which a pull request must not be able to read into the graph by naming it; a
+        link and a submodule's files are not read."""
+        if self._tracked is None:
+            names = self.config.tracked
+            self._tracked = TrackedFiles(sorted(self.git_files() if names is None else names))
+        return self._tracked
+
+    def git_files(self) -> set[str]:
+        """The regular files in git's index under the repository's root, by their paths from it;
+        none, with a warning, where git cannot list them (no git, or a repository another user
+        owns)."""
+        names: set[str] = set()
+        problem = ''
+        try:
+            listing = subprocess.run(
+                ['git', '-C', str(self.config.root), 'ls-files', '-z', '--stage', '--'],
+                capture_output=True,
+                check=False,
+                timeout=120,
+            )
+            if listing.returncode != 0:
+                lines = listing.stderr.decode(errors='replace').strip().splitlines()
+                problem = lines[0] if lines else f'git exited with status {listing.returncode}'
+        except (OSError, subprocess.SubprocessError) as error:
+            listing, problem = None, str(error) or type(error).__name__
+        if listing is not None and not problem:
+            for record in listing.stdout.split(b'\0'):
+                info, _, raw = record.partition(b'\t')
+                # A link (120000) and a submodule (160000) are not regular files.
+                if info.split(b' ')[0] in (b'100644', b'100755'):
+                    try:
+                        names.add(raw.decode('utf-8'))
+                    except UnicodeDecodeError:
+                        continue
+        if problem:
+            self.graph.warn(
+                f'git could not list the files of the repository ({problem}), so the columns of the '
+                'data files queries read by path are not read from them'
+            )
+        return names
+
+    def shipped_columns(self, read: Mapping[str, Any]) -> tuple[str, list[tuple[str, str]]] | None:
+        """The first tracked Parquet or CSV file under the repository ``read``'s paths match, from
+        the root, and its columns; None for files elsewhere (a URL, an absolute path, a drive, a
+        path that leaves the repository) and for files the repository does not hold. Each answer
+        is kept, as a build asks for it again for every read of the same files."""
+        fmt = read.get('format')
+        if fmt not in ('parquet', 'csv'):
+            return None
+        for path in read.get('paths') or []:
+            if not is_local_path(path):
+                continue
+            key = (fmt, path, read.get('delimiter'), read.get('header', True))
+            if key not in self._shipped:
+                self._shipped[key] = data_file_columns(
+                    str(self.config.root),
+                    path,
+                    fmt,
+                    self.tracked(),
+                    delimiter=read.get('delimiter'),
+                    header=read.get('header', True),
+                )
+            found = self._shipped[key]
+            if found is not None and self.pointer(found[0]):
+                found = None
+            elif found is None:
+                self.note_unread(fmt, path)
+            if found is not None:
+                self.watch(self.config.root / found[0])
+                return found
+        return None
+
+    def pointer(self, name: str) -> bool:
+        """Whether the tracked file ``name`` is a Git LFS pointer, as a working tree has it where
+        the data was not fetched: its text is not the data, so it is not read as it. Noted."""
+        try:
+            with (self.config.root / name).open('rb') as handle:
+                head = handle.read(len(LFS_POINTER))
+        except OSError:
+            return False
+        if head != LFS_POINTER:
+            return False
+        self.record_unread(name)
+        return True
+
+    def note_unread(self, fmt: str, path: str) -> None:
+        """Note the first data file of a tree written from a commit that ``path`` matches and that
+        is not the data (see :class:`konstruct.engine.snapshot.Held`), which a read of ``path``
+        then has no columns from."""
+        if self.config.unread:
+            first = TrackedFiles(sorted(self.config.unread)).first(path, fmt)
+            if first is not None:
+                self.record_unread(first)
+
+    def record_unread(self, name: str) -> None:
+        """Note in the graph that ``name``, a data file a read names, was not read as the data."""
+        noted = {*self.graph.meta.get('unread_files', []), name}
+        if 'unread_files' not in self.graph.meta:
+            self.graph.warn(
+                f'{name} is a Git LFS pointer, or a filter stores it as other text, so the columns of the '
+                'data files read from it are not read'
+            )
+        self.graph.meta['unread_files'] = sorted(noted)
 
     def columns_known(self, relation: Node) -> bool:
         """Whether a relation's columns are listed by something that defines it (the warehouse,
@@ -414,11 +681,24 @@ class Builder:
             name: {statement.conditions[i] for i in positions}
             for name, positions in statement.row_conditions.items()
         }
+        shaped = {
+            name: {statement.conditions[i] for i in positions}
+            for name, positions in statement.shaped_by.items()
+        }
         readings = {name: statement.readings.get(name) for name in statement.columns}
         shape = self.written.get(target.id)
         if shape is None:
             shape = self.written[target.id] = _Shape(set(statement.conditions), held, readings)
+            shape.keyed_joins = [
+                {
+                    'conditions': {statement.conditions[i] for i in join['conditions']},
+                    'keys': {statement.conditions[i] for i in join['keys']},
+                    'columns': list(join['columns']),
+                }
+                for join in statement.keyed_joins
+            ]
         else:
+            shape.keyed_joins = []
             shape.conditions |= set(statement.conditions)
             # A column one of the statements does not write holds nothing on the rows of that one.
             shape.held = {n: shape.held.get(n, set()) & held.get(n, set()) for n in {*shape.held, *held}}
@@ -427,6 +707,9 @@ class Builder:
                 for n in {*shape.readings, *readings}
             }
         shape.aggregates |= set(statement.aggregated)
+        shape.makes_rows |= statement.makes_rows
+        for name, found in shaped.items():
+            shape.shaped.setdefault(name, set()).update(found)
         shape.read(statement)
         # Where the relations it reads sit, which decides where their own conditions apply.
         for key, value in (
@@ -443,8 +726,24 @@ class Builder:
             target.attrs['conditions'] = conditions
         else:
             target.attrs.pop('conditions', None)
+        keyed = [
+            {
+                'conditions': [i for i, text in enumerate(conditions) if text in join['conditions']],
+                'keys': [i for i, text in enumerate(conditions) if text in join['keys']],
+                'columns': join['columns'],
+            }
+            for join in shape.keyed_joins
+        ]
+        if keyed:
+            target.attrs['keyed_joins'] = keyed
+        else:
+            target.attrs.pop('keyed_joins', None)
+        if shape.makes_rows:
+            target.attrs['makes_rows'] = True
+        else:
+            target.attrs.pop('makes_rows', None)
         for column in self.graph.columns_of(target.id):
-            for attr in ('row_conditions', 'row_reading', 'aggregates_rows'):
+            for attr in ('row_conditions', 'shaped_by', 'row_reading', 'aggregates_rows'):
                 column.attrs.pop(attr, None)
             reading = shape.readings.get(column.name)
             if reading:
@@ -454,6 +753,13 @@ class Builder:
             if conditions and column.name in shape.held:
                 found = shape.held[column.name]
                 column.attrs['row_conditions'] = [i for i, text in enumerate(conditions) if text in found]
+            if conditions and column.name in shape.shaped:
+                found = shape.shaped[column.name]
+                positions = [i for i, text in enumerate(conditions) if text in found]
+                # Every condition shaping it reads as no list (world_facts._rows), so only a column
+                # some condition of its relation does not shape records one.
+                if len(positions) < len(conditions):
+                    column.attrs['shaped_by'] = positions
 
     def apply(
         self,
@@ -463,17 +769,55 @@ class Builder:
         origin: str,
         label: str,
         via: str | None = None,
+        macros: Callable[[], list[str]] | None = None,
+        columns_asked: Sequence[str] = (),
+        dialect: str | None = None,
     ) -> None:
-        """Turn one statement's lineage into feeds and derived_from edges."""
+        """Turn one statement's lineage into feeds and derived_from edges. ``macros`` gives the
+        names of the macros the SQL may hold the placeholder of (:func:`dbt.unknown_macros`);
+        ``columns_asked`` are the relations whose columns the model's template asked the warehouse
+        for, which the sandbox did not have (:attr:`dbt.ModelSql.columns_asked`), and ``dialect``
+        the one the statement's expressions are written in."""
         attrs: dict[str, Any] = {'origin': origin}
         if via:
             attrs['via'] = via
         for error in statement.errors:
             self.graph.warn(f'{label}: {error}')
+        for key, files in statement.files.items():
+            self.file(key, files, origin)
         if target is None and statement.target:
             target = self.relation(statement.target, origin)
         if target is None:
             return
+        # Why the relation's columns may be more than the lineage follows: its SQL could not be
+        # analysed, selects a macro the sandbox did not know with no name (which may build any
+        # columns, as a star does) where a column it builds is unnamed or reaches no column, or
+        # selects * from relations whose columns are unknown, with what says so, for explain to give.
+        # A template that asked the warehouse for a relation's columns got none, so what it built
+        # from them (a NULL for each column the relation seems to lack) is not what dbt builds.
+        failed = [e for e in statement.errors if statement.kind == 'unparsed' or e.startswith(LINEAGE_FAILED)]
+        open_ended = any(
+            (UNNAMED.fullmatch(name) and _UNRENDERED.search(statement.expressions.get(name) or ''))
+            or statement.expressions.get(name) == UNRESOLVED
+            for name in statement.columns
+        )
+        macro = statement.macros if open_ended else []
+        star = [e for e in statement.errors if e.startswith(STAR_UNKNOWN)]
+        if failed or statement.kind == 'unparsed':
+            target.attrs['partial_lineage'] = 'failed'
+            target.attrs['lineage_warning'] = failed[0] if failed else 'the SQL could not be parsed'
+        elif (macro or columns_asked or star) and 'partial_lineage' not in target.attrs:
+            target.attrs['partial_lineage'] = (
+                'macro' if macro else 'columns_unknown' if columns_asked else 'star'
+            )
+            target.attrs['lineage_warning'] = (
+                _macro_warning(macro[0], macros() if macros else [])
+                if macro
+                else _columns_warning(columns_asked)
+                if columns_asked
+                else star[0]
+            )
+        unknown = target.attrs.get('partial_lineage') == 'columns_unknown'
 
         def record(edge: Edge | None) -> None:
             # Several tasks can write the same edge (the same op twice in a job, two DAGs
@@ -505,6 +849,10 @@ class Builder:
             # or not a dbt catalog lists it (one generated before the model was).
             out.attrs.pop('documented_only', None)
             expression = statement.expressions.get(name)
+            if unknown and not sources and expression and _fills_null(expression, dialect):
+                # A NULL the template wrote for a column it could not find among columns it had
+                # none of, or a column built from such NULLs: its value is unknown, not a constant.
+                expression = None
             if expression and not expression.endswith('.*'):
                 # The column as SQL over physical columns, with CTEs and aliases inlined.
                 out.attrs['expression'] = expression
@@ -529,6 +877,9 @@ class Builder:
         dialect: str | None = None,
     ) -> list[StatementLineage]:
         dialect = dialect or self.dialect
+        # Made before the analysis, so that the columns the repository's files have are its schema.
+        for key, read in files_read(sql, dialect=dialect).items():
+            self.file(key, read)
         # The columns the analysis is given are those known when it runs, which SQL applied before
         # it adds to, and so is the key: a cached analysis is used only with the same columns. Only
         # the relations the SQL names can matter, and the rest would make every file cost in
@@ -570,6 +921,7 @@ class Builder:
         projects = self.load_dbt()
         log.info('reading warehouses')
         self.load_warehouses(projects)
+        self.settle_dialects()
         feeds = self.read_ingestion()
         self.load_loaders()
         self.apply_ingestion(feeds + self.read_dlt_versions())
@@ -582,14 +934,21 @@ class Builder:
         log.info('reading DAGs, jobs and SQL files')
         used_sql = self.load_airflow()
         self.load_dagster()
-        self.load_spark()
+        self.load_data_factory()
+        self.load_ssis()
         self.load_sql_files(projects, used_sql)
+        # After the SQL files, so a table a job reads is known with its columns.
+        self.load_spark()
+        self.load_bundles()
         log.info('reading BI models, definitions and usage')
         self.load_inputs()
         self.load_powerbi()
         self.load_definitions()
+        # Ossie before the semantic layer: an authored Ossie metric is the project's own definition.
         self.load_ossie()
+        self.load_semantic_layer()
         self.load_usage()
+        self.load_categories()
         # On the graph, so that what reads it later (diff, the lockfile) takes the same relations'
         # columns as guessed.
         for relation in self.guessed(self.schema_columns()):
@@ -607,12 +966,18 @@ class Builder:
                 'run `konstruct trust` after reviewing it'
             )
         self.graph.meta['dialect'] = self.dialect
+        choice = self.dialect_choice or Choice(None, 'default')
+        self.graph.meta['dialect_source'] = choice.source
+        self.graph.meta['dialect_evidence'] = list(choice.evidence)
+        self.graph.meta['dialect_inferred'] = self.inference.records() if self.inference is not None else []
         self.graph.meta['default_catalog'] = self.default_catalog
         self.graph.meta['default_schema'] = self.default_schema
         self.graph.meta['inputs'] = self.inputs
         self.graph.meta['sources'] = self.sources
         self.graph.meta['watched'] = sorted(self.watched)
         self.graph.meta['watched_files'] = watched_files(self.seen)
+        if self.left_out:
+            self.graph.meta['watched_links_outside'] = sorted(self.left_out)[:MAX_WATCHED]
         self.graph.meta['watched_siblings'] = [
             {
                 'root': '.',
@@ -634,9 +999,14 @@ class Builder:
     def load_dbt(self) -> list[dbt.DbtProject]:
         projects = dbt_projects(self.config)
         self.loads: list[dbt.DbtLoad] = []
+        given = self.config.dbt_vars
         for project in projects:
             run_dbt, why_not = self.config.run_dbt, 'running dbt is disabled'
-            if run_dbt and dbt.artefacts_stale(project) and not self.config.trusted:
+            if self.config.repository is not None:
+                # Built from a repository's files on GitHub, where there is no dbt to enable.
+                why_not = 'dbt does not run on a repository fetched from GitHub'
+            stale = dbt.artefacts_stale(project, given, dbt.made_with(project))
+            if run_dbt and stale and not self.config.trusted:
                 # dbt runs the repository's macros and models with the user's environment and
                 # profile, whatever the profile names, so only a trusted project runs it.
                 run_dbt, why_not = False, 'dbt is not run until the project is trusted'
@@ -645,18 +1015,57 @@ class Builder:
             # dbt_project.yml was read when the project was found, the repository's own
             # profiles.yml is read to connect, and the renderer reads installed packages' macros.
             self.watch_read(project.root / 'dbt_project.yml', project.found)
+            for warning in project.warnings:
+                self.graph.warn(warning)
+            if self.config.repository is not None:
+                # A build from GitHub fetches the dbt project's folder alone: nothing above it is
+                # there to read, trusted or not.
+                for above in project.above:
+                    self.graph.warn(
+                        f'dbt: {project.name}: macro-paths names {above}, above the dbt project, '
+                        'which a build from GitHub does not fetch, so it is not read'
+                    )
+            elif project.above and self.config.trusted:
+                project.read_above()
+            elif project.above:
+                for above in project.above:
+                    self.graph.warn(
+                        f'dbt: {project.name}: macro-paths names {above}, above the folder Konstruct '
+                        'builds, so it is read only once the project is trusted'
+                    )
+                self.untrusted.append(f'the macro paths above the build in {project.name}')
             self.watch(*project.source_paths)
             self.watch(*repository_profiles(self.config, [project]))
             packages = project.root / 'dbt_packages'
             if packages.is_dir():
                 self.watch(*sorted(p / 'macros' for p in packages.iterdir() if (p / 'macros').is_dir()))
-            status = dbt.ensure_artefacts(project, run_dbt=run_dbt, graph=self.graph, why_not=why_not)
+            status = dbt.ensure_artefacts(
+                project, run_dbt=run_dbt, graph=self.graph, why_not=why_not, vars=given
+            )
             artefacts = [project.manifest_path, project.catalog_path]
-            if len(self.config.inside(artefacts)) < len(artefacts):
-                loaded = None  # the dbt artefacts link outside the project, which needs trust
-            else:
-                self.watch(*artefacts)
-                loaded = dbt.load(project, self.graph, dialect=self.config.dialect, keep=self.config.inside)
+            with contextlib.ExitStack() as stack:
+                fetched = self.fetch_packages(project, stack)
+                if fetched is not None and fetched.packages:
+                    status += '; dbt packages fetched: ' + ', '.join(p.name for p in fetched.packages)
+                if len(self.config.inside(artefacts)) < len(artefacts):
+                    loaded = None  # the dbt artefacts link outside the project, which needs trust
+                else:
+                    self.watch(*artefacts)
+                    loaded = dbt.load(
+                        project,
+                        self.graph,
+                        dialect=self.config.dialect,
+                        keep=self.config.inside,
+                        target=self.config.dbt_target,
+                        packages=None if fetched is None else fetched.packages,
+                        vars=self.config.dbt_vars,
+                        # Models dbt has not compiled are rendered for the profile's adapter, as
+                        # dbt would, so adapter.dispatch chooses the macros of the SQL's dialect;
+                        # without a profile, for the dialect given or the repository's adapter.
+                        adapter=None
+                        if project.manifest_path.is_file()
+                        else adapter_for(project, self.config.dbt_target, self.config.dialect, self.inferred),
+                    )
             entry = {
                 'input': 'dbt',
                 'name': project.name,
@@ -671,12 +1080,117 @@ class Builder:
                 f'{count} {kind}{"s" if count != 1 else ""}' for kind, count in loaded.counts.items() if count
             )
             self.loads.append(loaded)
-            self.complete |= loaded.catalogued
-            self.dialect = self.dialect or loaded.dialect
+            listed = loaded.catalogued | dbt.headed_seeds(self.graph, project, self.config.inside)
+            self.complete |= listed
+            if self.dialect is None and loaded.dialect:
+                self.dialect = loaded.dialect
+                self.dialect_choice = Choice(loaded.dialect, 'manifest', (project.name,))
             self.default_catalog = self.default_catalog or loaded.default_catalog
             self.default_schema = self.default_schema or loaded.default_schema
         self.inputs['dbt_projects'] = len(self.loads)
+        invocation = self.config.options.get('vars')
+        if invocation:
+            # Only the invocation's vars: a later reading of a commit puts them over that commit's
+            # own [dbt] vars, as this build put them over the working tree's
+            # (konstruct.inputs.dbt.built_vars).
+            self.graph.meta['dbt_vars'] = invocation
         return projects
+
+    def settle_dialects(self) -> None:
+        """The dialect of each dbt project that names none of its own (by an option, the
+        configuration or its manifest's adapter): the warehouse's, else its profile's, else, for
+        a project with no profile, the adapter the repository's files name (:meth:`inferred`),
+        else the build's; never another project's profile. The build's own, for the SQL outside
+        dbt, is then the first project's when nothing else named one, else, where no project has
+        a profile, the repository's adapter. An adapter type, the manifest's or the profile's,
+        whose dialect Konstruct does not read is warned of once for each project. Each model
+        whose dialect is not the build's then records its own
+        (:func:`konstruct.inputs.dialect.dialect_of`), which ``diff`` and ``review`` read each
+        changed model's SQL in."""
+        from konstruct.core.sql import dialect_for
+        from konstruct.inputs.dbt import profile_target
+
+        build = self.dialect
+        target = self.config.dbt_target
+        profiled = False
+        for loaded in self.loads:
+            if loaded.dialect is not None:
+                continue
+            unread = loaded.adapter
+            own = self.warehouse_dialect
+            choice = Choice(own, 'profile', (loaded.project.name,))
+            has_profile = profile_target(loaded.project, target) is not None
+            profiled |= has_profile
+            if own is None:
+                kind = profile_type(loaded.project, target)
+                own = dialect_for(kind)
+                choice = Choice(own, 'profile', (loaded.project.name,))
+                unread = unread or kind
+                found = None if has_profile else self.inferred().choice()
+                if found is not None and found.dialect:
+                    own, choice = found.dialect, found
+            if unread and not dialect_for(unread):
+                self.graph.warn(unread_adapter(loaded.project.name, unread))
+            loaded.dialect = own or build
+            if self.dialect is None and own:
+                self.dialect = own
+                self.dialect_choice = choice
+        if self.dialect is None and not profiled:
+            found = self.inferred().choice()
+            if found is not None:
+                self.dialect, self.dialect_choice = found.dialect, found
+        for loaded in self.loads:
+            if loaded.dialect != self.dialect:
+                for model in loaded.models:
+                    if model.node_id in self.graph.nodes:
+                        self.graph.nodes[model.node_id].attrs['dialect'] = loaded.dialect
+
+    def inferred(self) -> Inference:
+        """The dbt adapter the repository's own files name (:func:`konstruct.inputs.dialect.infer`),
+        read the first time a project without a profile, or a build no profile or option names a
+        dialect for, asks; or the one another build took (:attr:`Config.inferred`). Each file read
+        is watched, so a change to it makes the graph stale: those above the project too, which
+        :func:`~konstruct.inputs.dialect.infer` reads only within its git repository."""
+        if self.inference is None:
+            self.inference = infer(self.config.root)
+            for path in self.inference.read:
+                self.watch_read(path, identity(path))
+        return self.inference
+
+    def fetch_packages(self, project: dbt.DbtProject, stack: contextlib.ExitStack) -> Fetched | None:
+        """The dbt packages of a project whose models are read from their files and that has no
+        ``dbt_packages/``, fetched while ``stack`` is open, when :attr:`Config.fetch_packages`
+        asks for them; None when it does not, or the project needs none."""
+        from konstruct.inputs import packages
+
+        if (
+            not self.config.fetch_packages
+            or project.manifest_path.is_file()
+            or not packages.needed(project.root)
+        ):
+            return None
+        if 'packages' not in self.config.options and not self.config.trusted:
+            # The packages file chooses what is requested and from where, so only a trusted
+            # configuration turns fetching on; the command line's own option needs no trust.
+            self.untrusted.append(f'fetching the dbt packages of {project.name}')
+            return None
+        hosts = self.config.package_hosts
+        if hosts and not self.config.trusted:
+            # The repository's own configuration would choose where requests go.
+            self.untrusted.append('the dbt package hosts konstruct.toml adds')
+            hosts = []
+        self.watch(*(project.root / name for name in packages.files_of(project.root)))
+        if self.package_budget is None:
+            self.package_budget = packages.Budget.start()
+        fetched = stack.enter_context(
+            packages.fetch(project.root, boundary=self.config.root, hosts=hosts, budget=self.package_budget)
+        )
+        for problem in fetched.problems:
+            self.graph.warn(
+                f'dbt: {project.name}: the dbt package {problem}; '
+                'models that call its macros are read without them'
+            )
+        return fetched
 
     def load_warehouses(self, projects: list[dbt.DbtProject]) -> None:
         count = 0
@@ -742,7 +1256,10 @@ class Builder:
                     'note': warehouse.source,
                 }
             )
-            self.dialect = self.dialect or connector.dialect
+            self.warehouse_dialect = self.warehouse_dialect or connector.dialect
+            if self.dialect is None and connector.dialect:
+                self.dialect = connector.dialect
+                self.dialect_choice = Choice(connector.dialect, 'warehouse')
             if self.default_schema is None and connector.default_schema and relations:
                 # Unqualified tables in SQL files and DAGs then resolve inside this warehouse.
                 self.default_catalog = self.default_catalog or relations[0].parts[0]
@@ -1146,6 +1663,7 @@ class Builder:
                 node.attrs.setdefault(key, value)
             node.attrs.pop('inferred', None)
         node.attrs['in_warehouse'] = True
+        self._list_columns(node, meta)
         if meta.view_sql and 'dbt' not in node.origins:
             node.attrs['view_sql'] = meta.view_sql
         for column in meta.columns:
@@ -1170,6 +1688,30 @@ class Builder:
                 for key, value in column.attrs.items():
                     existing.attrs.setdefault(key, value)
 
+    def _list_columns(self, node: Node, meta: RelationMeta) -> None:
+        """What the warehouse says the relation has, in its order and with its types, as the node's
+        ``listing``: the columns the graph holds beyond it (a YAML column the warehouse lacks, one a
+        query inferred) are not the relation's, and a struct's fields are inside a column. A listing
+        another warehouse gave differently leaves it empty: no listing is then trusted."""
+        listing = [
+            {'name': c.name, 'type': c.data_type, 'source': 'warehouse'}
+            for c in meta.columns
+            if not c.attrs.get('nested')
+        ]
+        if not listing:
+            return
+        known = node.attrs.get('listing')
+        if (
+            known
+            and known[0].get('source') == 'header'
+            and [e['name'] for e in known] != [e['name'] for e in listing]
+        ):
+            node.attrs['listing'] = []  # the seed's file and the warehouse disagree
+        elif known is None or (known and known[0].get('source') != 'warehouse'):
+            node.attrs['listing'] = listing  # the warehouse over a catalog
+        elif known != listing:
+            node.attrs['listing'] = []
+
     def link_shared_relations(self) -> None:
         """Connect nodes that describe one physical relation, such as a seed and the dbt source
         that reads the table it loads: the producer feeds the reader, column by column."""
@@ -1185,7 +1727,13 @@ class Builder:
                 if n.id.startswith(('model.', 'source.', 'seed.', 'snapshot.'))
             ]
             unseen = [n for n in nodes if not n.attrs.get('in_warehouse')]
-            if unseen:
+            if unseen and self.config.repository is not None:
+                # No clone to run dbt in: what is true, without advice the user cannot follow.
+                self.graph.warn(
+                    f'dbt: {loaded.project.name}: built from files, without a catalog or a warehouse, '
+                    f'so the column types of {len(unseen)} dbt node(s) are unknown'
+                )
+            elif unseen:
                 self.graph.warn(
                     f'dbt: {loaded.project.name}: no catalog.json and {len(unseen)} dbt node(s) not found in '
                     'a warehouse, so their column types are unknown; run `dbt docs generate`'
@@ -1216,7 +1764,7 @@ class Builder:
                         considered.update(m.node_id for m in ready)
                         self.prepare_models(ready, loaded, prepared)
                     node = self.graph.nodes[model.node_id]
-                    key, schema, guessed, dialect = self.model_key(model, loaded)
+                    key, schema, guessed, dialect, base = self.model_key(model, loaded)
                     early = prepared.pop(model.node_id, None)
 
                     def compute(
@@ -1227,6 +1775,7 @@ class Builder:
                         loaded: dbt.DbtLoad = loaded,
                         early: tuple[str, Any, bool] | None = early,
                         key: str = key,
+                        base: str = base,
                     ) -> Any:
                         if early is not None and early[0] == key:
                             self.workers.used += early[2]
@@ -1240,6 +1789,7 @@ class Builder:
                                 loaded.default_schema,
                                 model.relation,
                                 guessed,
+                                base,
                             )
                         )
 
@@ -1250,7 +1800,26 @@ class Builder:
                     if not model.compiled:
                         node.attrs['lineage'] = 'from uncompiled SQL'
                     for statement in selects[-1:]:
-                        self.apply(statement, target=node, origin='dbt', label=f'dbt model {node.name}')
+                        if node.path:
+                            # The SQL is the model's file as dbt or the sandbox rendered it.
+                            statement.errors = [
+                                f'could not parse the SQL rendered from {node.path}{e[len(UNPARSED) :]}'
+                                if e.startswith(UNPARSED)
+                                else f'{LINEAGE_FAILED} in {node.path}{e[len(LINEAGE_FAILED) :]}'
+                                if e.startswith(LINEAGE_FAILED)
+                                else e
+                                for e in statement.errors
+                            ]
+                        self.apply(
+                            statement,
+                            target=node,
+                            origin='dbt',
+                            label=f'dbt model {node.name}',
+                            macros=functools.partial(self.unknown_macros, node, loaded),
+                            columns_asked=model.columns_asked,
+                            dialect=dialect,
+                        )
+                        self.documented_only(node, statement, loaded)
                     applied.add(model.node_id)
                     count += 1
                     progress.debug('%d of %d models', index + 1, len(ordered))
@@ -1259,19 +1828,68 @@ class Builder:
             self.workers.close()
         self.inputs['dbt_models'] = count
 
+    def unknown_macros(self, node: Node, loaded: dbt.DbtLoad) -> list[str]:
+        """The macros of packages Konstruct does not know that the file of the model ``node``
+        calls (:func:`dbt.unknown_macros`), read only from a regular file inside the project, and
+        not from one larger than :data:`MACRO_SCAN_LIMIT`, which no model's file is."""
+        root = self.config.root.resolve()
+        path = (root / node.path).resolve() if node.path else None
+        if path is None or not path.is_relative_to(root) or not path.is_file():
+            return []
+        try:
+            if path.stat().st_size > MACRO_SCAN_LIMIT:
+                return []
+            template = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            return []
+        return dbt.unknown_macros(template, loaded.project.name, loaded.packages)
+
+    def documented_only(self, node: Node, statement: StatementLineage, loaded: dbt.DbtLoad) -> None:
+        """Mark the columns of a model that only its YAML documents: where its SQL lists all the
+        model's columns, those the SQL does not build, unless a catalog or the warehouse lists them
+        (then the SQL changed since, and the column is there). Applied before the models that read
+        it are analysed, which then do not take it for one of its columns. Only a list of columns
+        certainly whole counts: none when the statement has any error, or a column the SQL leaves
+        unnamed, a star it did not expand or a macro the sandbox could not render, any of which
+        may build the column the YAML documents."""
+        if node.id not in self.complete or node.id in loaded.catalogued or statement.errors:
+            return
+        for name in statement.columns:
+            expression = statement.expressions.get(name) or ''
+            if UNNAMED.fullmatch(name) or _UNRENDERED.search(expression) or expression.endswith('*'):
+                return
+        built = {c.id for name in statement.columns if (c := self.graph.column(node.id, name)) is not None}
+        for column in self.graph.columns_of(node.id):
+            if (
+                column.id not in built
+                and not column.attrs.get('nested')
+                and not column.attrs.get('in_warehouse')
+            ):
+                column.attrs['documented_only'] = True
+
     def model_key(
         self, model: dbt.ModelSql, loaded: dbt.DbtLoad
-    ) -> tuple[str, dict[str, Any], list[str], str | None]:
-        """A model's cache key, the schema of the models it reads, those of them whose columns are only
-        guessed, and its dialect."""
+    ) -> tuple[str, dict[str, Any], list[str], str | None, str]:
+        """A model's cache key, the schema of the models and files it reads, those of them whose
+        columns are only guessed, its dialect, and its project's folder from the repository's root,
+        which the paths of the files it reads are relative to."""
         node = self.graph.nodes[model.node_id]
+        # Never the build's alone, which may be another project's profile (see settle_dialects).
+        dialect = loaded.dialect
+        base = self.rel_path(loaded.project.root).replace(os.sep, '/')
+        base = '' if base == '.' else base
+        files = self.model_files.get(model.node_id)
+        if files is None:
+            files = self.model_files[model.node_id] = files_read(model.sql, dialect=dialect, base=base)
         upstream = [self.graph.nodes[u] for u in model.upstream if u in self.graph.nodes]
+        # Made before the analysis, so that the columns the repository's files have are its schema.
+        upstream += [self.file(key, read) for key, read in files.items()]
         schema = self.schema_columns(upstream)
         guessed = self.guessed(schema)
         key = Cache.key(
-            'dbt', model.sql, self.dialect, model.relation, schema, guessed, node.attrs.get('checksum')
+            'dbt', model.sql, dialect, model.relation, schema, guessed, node.attrs.get('checksum'), base
         )
-        return key, schema, guessed, loaded.dialect or self.dialect
+        return key, schema, guessed, dialect, base
 
     def prepare_levels(
         self,
@@ -1340,7 +1958,7 @@ class Builder:
         found: dict[str, Any] = {}
         work = []
         for model in models:
-            key, schema, guessed, dialect = self.model_key(model, loaded)
+            key, schema, guessed, dialect, base = self.model_key(model, loaded)
             if key in self.cache.entries:
                 found[model.node_id] = self.cache.entries.get(key)
                 continue
@@ -1356,6 +1974,7 @@ class Builder:
                         loaded.default_schema,
                         model.relation,
                         guessed,
+                        base,
                     ),
                 )
             )
@@ -1651,6 +2270,55 @@ class Builder:
             found.update(statement.references)
         return sorted(found)
 
+    def load_categories(self) -> None:
+        """The values of the low-cardinality text columns that ``[categories] columns`` lists, with
+        their counts, on the columns. Only from a trusted configuration: the values are copied into
+        the graph, and a list from a repository that is not trusted is ignored, with a warning.
+        A column that is sensitive (by a term, a tag, a masking policy or the lineage of one) is
+        not read. What could not be read is noted on ``meta.categories``, never a warning, so a
+        limit cannot fail a strict build."""
+        import time
+
+        from konstruct.analysis.sensitivity import Settings, sensitive_columns
+        from konstruct.inputs import categories
+
+        settings = self.config.categories
+        if not settings.enabled:
+            return
+        if not self.config.trusted:
+            # A cloned repository could otherwise copy any column of a warehouse the user has
+            # connected, such as the one in their own dbt profile, into the graph it shares.
+            self.untrusted.append('the values of the columns [categories] columns lists')
+            return
+        if not self.warehouse_relations:
+            return
+        for pattern in categories.catch_all(settings.columns):
+            self.graph.warn(
+                f'[categories] columns lists {pattern!r}, every column of every relation: only the '
+                'check of column names then keeps personal data out of the graph; list the columns'
+            )
+        deadline = time.monotonic() + settings.seconds
+        sensitive = sensitive_columns(self.graph, Settings.read(self.config.sections.get('sensitivity')))
+        notes: list[str] = []
+        unprofiled: list[str] = []
+        for connector, relations in self.warehouse_relations:
+            skip = frozenset(
+                (relation.key, column.name)
+                for relation in relations
+                for node in self.graph.nodes_for_relation(relation.key)
+                for column in self.graph.columns_of(node.id)
+                if column.id in sensitive
+            )
+            result = categories.profile(connector, relations, settings, skip, deadline)
+            notes += result.notes
+            unprofiled += result.unprofiled
+            for (relation, name), found in result.found.items():
+                for node in self.graph.nodes_for_relation(relation):
+                    column = self.graph.column(node.id, name)
+                    if column is not None:
+                        column.attrs['categories'] = found
+        self.graph.meta['categories'] = {'notes': notes, 'not_profiled': sorted(set(unprofiled))}
+
     def load_usage(self) -> None:
         """Query history from the warehouses that have it, as usage counts on columns."""
         from konstruct.inputs import usage
@@ -1846,10 +2514,33 @@ class Builder:
         if patterns and not paths:
             return
         files: list[InputFile] = []
+        sniff = getattr(reader, 'sniff', None)
+        if sniff is not None and not accepts_head(sniff):
+            self.graph.warn(
+                f'{name}: `sniff` is not a function of the first bytes of a file, so it is not used'
+            )
+            sniff = None
+        limit = getattr(reader, 'max_bytes', None)
         for path in paths:
             rel = self.rel_path(path)
+            # An input whose patterns are common (``*.xml``) says which of those files are its own
+            # from their first bytes, so the others are neither read nor watched.
+            if callable(sniff):
+                try:
+                    with path.open('rb') as handle:
+                        head = handle.read(SNIFF_BYTES)
+                except OSError as error:
+                    self.graph.warn(f'{name}: cannot read {rel}: {error}')
+                    continue
+                if not sniff(head):
+                    continue
             self.watch(path, found=how_found(self.config, name, path, patterns))
             try:
+                # The size is asked of the file system first: a file the input would refuse is not
+                # read into memory to be refused.
+                if isinstance(limit, int) and limit > 0 and path.stat().st_size > limit:
+                    self.graph.warn(f'{name}: {rel} is larger than {limit >> 20} MiB and is not read')
+                    continue
                 files.append(InputFile(rel, path.read_bytes()))
             except OSError as error:
                 self.graph.warn(f'{name}: cannot read {rel}: {error}')
@@ -2001,6 +2692,73 @@ class Builder:
                 self.graph.warn(f'plugins: {plugin.label} count {key!r} is left out: {joined} is {taken}')
                 continue
             self.inputs[joined] = count
+
+    def load_data_factory(self) -> None:
+        """Azure Data Factory, Synapse and Fabric pipelines: tasks, the tables they write and the
+        lineage of each column, from files read and never run."""
+        from konstruct.engine.pipelines import PlanApplier
+        from konstruct.inputs import adf
+
+        files = discover_adf_files(self.config)
+        if files:
+            pipelines, activities = self.load_plan('adf', files, adf.read, PlanApplier)
+            if pipelines:
+                self.inputs['adf_pipelines'] = pipelines
+                self.inputs['adf_activities'] = activities
+
+    def load_ssis(self) -> None:
+        """SSIS packages: tasks, and the lineage of each column of the tables a data flow writes."""
+        from konstruct.engine.pipelines import PlanApplier
+        from konstruct.inputs import ssis
+
+        files = discover_ssis_files(self.config)
+        if files:
+            packages, tasks = self.load_plan('ssis', files, ssis.read, PlanApplier)
+            if packages:
+                self.inputs['ssis_packages'] = packages
+                self.inputs['ssis_tasks'] = tasks
+
+    def load_plan(
+        self,
+        kind: str,
+        files: list[Path],
+        read: Callable[[list[tuple[str, str]]], dict[str, Any]],
+        applier: Any,
+    ) -> tuple[int, int]:
+        """Read the files with ``read``, apply the plan, and give the pipelines and tasks made."""
+        texts: list[tuple[str, str]] = []
+        read_from: dict[str, Path] = {}
+        for path in files:
+            rel = self.rel_path(path).replace(os.sep, '/')
+            read_from[rel] = path
+            try:
+                if path.stat().st_size > MAX_PIPELINE_BYTES:
+                    # A walked JSON file too large to be a factory resource is not one.
+                    if kind == 'ssis':
+                        self.graph.warn(
+                            f'{kind}: {rel}: larger than {MAX_PIPELINE_BYTES >> 20} MiB, not read'
+                        )
+                    continue
+                texts.append((rel, _decode_xml_or_json(path.read_bytes())))
+            except OSError as error:
+                self.graph.warn(f'{kind}: cannot read {rel}: {error}')
+        key = Cache.key(kind, hashlib.sha256('\0'.join(f'{p}\0{t}' for p, t in texts).encode()).hexdigest())
+        plan = self.cache.get_or_compute(key, lambda: read(texts))
+        # A JSON file in a folder named for a resource may be another tool's: only the files a
+        # resource was read from make the graph stale when they change.
+        used = set(plan.get('used', [])) if kind == 'adf' else set(read_from)
+        for rel, path in read_from.items():
+            if rel in used:
+                self.watch(path, found=how_found(self.config, kind, path))
+        pipelines, tasks = applier(self, plan).apply()
+        by_path: dict[str, list[str]] = {}
+        for pipeline in plan.get('pipelines', []):
+            by_path.setdefault(pipeline['path'], []).append(pipeline['name'])
+        for rel, _ in texts:
+            found = by_path.get(rel, [])
+            if found:
+                self.sources.append({'input': kind, 'path': rel, 'detail': ', '.join(found)})
+        return pipelines, tasks
 
     def load_powerbi(self) -> None:
         """Power BI semantic models (TMDL) as exposures: each table reads the warehouse tables its
@@ -2184,6 +2942,69 @@ class Builder:
                 )
         return added
 
+    def glossary_terms(self, terms: list[definitions.Term]) -> list[definitions.Term]:
+        """The terms of the glossary files that definitions.yml does not define (see
+        :mod:`konstruct.semantics.glossary`). What each is built from is kept in
+        ``self.glossary_uses`` for :meth:`use_terms`, once the terms are nodes."""
+        from konstruct.semantics import glossary
+
+        self.glossary_uses = {}
+        paths: list[tuple[Path, str]] = []
+        for path in discover_glossary_files(self.config):
+            self.watch(path, found=how_found(self.config, 'glossary', path))
+            paths.append((path, self.rel_path(path)))
+        if not paths:
+            return []
+        problems: list[str] = []
+        read = glossary.read(paths, terms, problems)
+        for problem in [*problems, *read.problems]:
+            self.graph.warn(f'glossary: {problem}')
+        found: list[definitions.Term] = []
+        for term in read.terms:
+            found.append(
+                definitions.Term(
+                    name=term.name,
+                    definition=term.text,
+                    path=term.path,
+                    line=term.line,
+                    synonyms=list(term.synonyms),
+                )
+            )
+            if term.uses:
+                self.glossary_uses[term.name] = list(term.uses)
+        for (_, relative), (entries, kept) in zip(paths, read.counts, strict=True):
+            if entries:
+                self.sources.append(
+                    {
+                        'input': 'glossary',
+                        'path': relative,
+                        'detail': f'{entries} entr{"y" if entries == 1 else "ies"}, {kept} term{"s" if kept != 1 else ""}',
+                    }
+                )
+        if found:
+            self.inputs['glossary_terms'] = len(found)
+        self.glossary_files = {relative for _, relative in paths}
+        return found
+
+    def use_terms(self, glossary: list[definitions.Term]) -> None:
+        """What each glossary term is built from: a ``relates_to`` edge with the role ``uses`` to
+        each term it names, and the names on the term as ``uses``. What it is built from, directly
+        or not, is worked out when asked (``define``), not stored. A node that another term of the
+        same id took is left alone."""
+        for term in glossary:
+            node = self.graph.nodes.get(f'term.{term.slug}')
+            if node is None or node.name != term.name or node.path != term.path:
+                continue
+            node.attrs['glossary'] = term.path
+            names = self.glossary_uses.get(term.name)
+            if names is None:
+                continue
+            for name in names:
+                target = self.graph.nodes.get(f'term.{definitions.slug(name)}')
+                if target is not None and target is not node and target.name == name:
+                    self.graph.add_edge(node.id, target.id, 'relates_to', role='uses')
+            node.attrs['uses'] = names
+
     def load_definitions(self) -> None:
         """Business terms from definitions.yml, attached to the columns they name."""
         terms: list[definitions.Term] = []
@@ -2202,9 +3023,52 @@ class Builder:
             self.sources.append(
                 {'input': 'definitions', 'path': rel, 'detail': f'{count} term{"s" if count != 1 else ""}'}
             )
+        glossary = self.glossary_terms(terms)
+        terms.extend(glossary)
         terms.extend(self.vocabulary_terms(terms))
         self.add_terms(terms)
+        self.use_terms(glossary)
         self.inputs['definitions'] = len(terms)
+
+    def load_semantic_layer(self) -> None:
+        """Business terms from each dbt project's semantic layer (MetricFlow): a metric, or a measure
+        no metric is named for, bound to the column its measure reads (see
+        :mod:`konstruct.semantics.metricflow`). A term of definitions.yml, a vocabulary or Ossie of
+        the same name is the project's own definition and is kept, and a name two projects declare
+        is a term of each."""
+        from konstruct.semantics import metricflow
+        from konstruct.semantics.definitions import slug
+
+        layers = []
+        semantic = [(loaded, loaded.semantic) for loaded in self.loads if loaded.semantic is not None]
+        if not semantic:
+            return  # the columns below are worked out only for a semantic layer to read
+        schema = self.schema_columns()
+        # A measure names a column its model lacks only where the graph has all the model's columns.
+        complete = frozenset(schema) - frozenset(self.guessed(schema))
+        for loaded, layer in semantic:
+            found, keys = metricflow.terms(self.graph, layer, loaded.dialect, complete)
+            layers.append((loaded, found, keys))
+        declared = Counter(name for _, found, _ in layers for name in {slug(t.name) for t in found})
+        shared = frozenset(name for name, count in declared.items() if count > 1)
+        for loaded, found, keys in layers:
+            count = metricflow.attach(
+                self.graph,
+                found,
+                keys,
+                loaded.project.name,
+                path=self.rel_path(loaded.project.root),
+                shared=shared,
+            )
+            if count:
+                self.sources.append(
+                    {
+                        'input': 'dbt semantic layer',
+                        'name': loaded.project.name,
+                        'detail': f'{count} term{"s" if count != 1 else ""}',
+                    }
+                )
+                self.inputs['semantic_layer_terms'] = self.inputs.get('semantic_layer_terms', 0) + count
 
     def add_terms(self, terms: list[definitions.Term]) -> None:
         """Term nodes for ``terms``, with their columns, filters and related terms."""
@@ -2453,16 +3317,18 @@ class Builder:
                     f'{" ".join(invocation.selectors)}` matched no dbt nodes'
                 )
 
-    def task_statement(self, statement: StatementLineage, task: Node, label: str) -> None:
+    def task_statement(
+        self, statement: StatementLineage, task: Node, label: str, origin: str = 'airflow'
+    ) -> None:
         for error in statement.errors:
             self.graph.warn(f'{label}: {error}')
         statement.errors = []
         if statement.target:
-            target = self.relation(statement.target, 'airflow')
-            self.graph.add_edge(task.id, target.id, 'feeds', origin='airflow')
-            self.apply(statement, target=target, origin='airflow', label=label, via=task.id)
+            target = self.relation(statement.target, origin)
+            self.graph.add_edge(task.id, target.id, 'feeds', origin=origin)
+            self.apply(statement, target=target, origin=origin, label=label, via=task.id)
         for read in statement.reads:
-            self.graph.add_edge(self.relation(read, 'airflow').id, task.id, 'feeds', origin='airflow')
+            self.graph.add_edge(self.relation(read, origin).id, task.id, 'feeds', origin=origin)
 
     def asset(self, uri: str) -> Node:
         """An Airflow asset: a known relation if the URI names one, otherwise a table node for it."""
@@ -2484,19 +3350,42 @@ class Builder:
         dialect (``[spark] dialect``), gives the tables it writes column lineage."""
         from konstruct.inputs import spark
 
-        files = discover_spark_files(self.config)
+        files = self.spark_found if self.spark_found is not None else discover_spark_files(self.config)
         statements_read = 0
+        views: dict[str, str] = {}
         for path in files:
             rel = self.rel_path(path)
             self.watch(path, found=how_found(self.config, 'spark', path))
             try:
                 job = spark.parse(path.read_text(encoding='utf-8'), rel)
-            except OSError as error:
+            except (OSError, UnicodeDecodeError) as error:
                 self.graph.warn(f'spark: cannot read {rel}: {error}')
                 continue
             for problem in job.problems:
                 self.graph.warn(f'spark: {problem}')
             writes: set[str] = set()
+            rules: dict[str, list[dict[str, Any]]] = {}
+            for expectation in job.expectations:
+                rules.setdefault(expectation.target, []).append(
+                    {
+                        'name': expectation.name,
+                        'constraint': expectation.constraint,
+                        'action': expectation.action,
+                        'path': rel,
+                        'line': expectation.line,
+                    }
+                )
+            for table, found in rules.items():
+                self.relation(table, 'spark').attrs['expectations'] = found
+            for feed in job.feeds:
+                self.relation(feed.target, 'spark').attrs['change_feed'] = {
+                    'source': feed.source,
+                    'keys': feed.keys,
+                    'sequence': feed.sequence,
+                    'scd_type': feed.scd_type,
+                    'path': rel,
+                    'line': feed.line,
+                }
             for item in job.statements:
                 sql = spark.without_session_catalog(item.sql, self.config.spark_dialect)
                 for statement in self.analyse_cached(sql, kind='spark', dialect=self.config.spark_dialect):
@@ -2507,10 +3396,39 @@ class Builder:
                     writes.add(statement.target)
                     target = self.relation(statement.target, 'spark')
                     target.path = target.path or rel
+                    if item.sql.startswith('CREATE OR REPLACE VIEW'):
+                        # A pipeline's view is one of the pipeline's, found by name from any file.
+                        earlier = views.setdefault(statement.target, rel)
+                        if earlier != rel:
+                            self.graph.warn(
+                                f'spark: the view {statement.target} is defined in {earlier} and in '
+                                f'{rel}: what reads it may be read from either'
+                            )
+                    if item.table_only:
+                        # Written by position or merged: the tables are known, the columns' sources
+                        # are not, and a column named for its position is not a column's source.
+                        statement = replace(
+                            statement,
+                            columns={},
+                            expressions={},
+                            references=[],
+                            conditions=[],
+                            row_conditions={},
+                            shaped_by={},
+                            aggregated=[],
+                            readings={},
+                            keyed_joins=[],
+                        )
+                        target.attrs['partial_lineage'] = 'by_position'
+                        target.attrs['lineage_warning'] = (
+                            f'{rel}:{item.line} writes it by position or merges into it, so its columns '
+                            'are not followed to their sources'
+                        )
                     self.apply(
                         statement, target=target, origin='spark', label=f'spark {rel}:{item.line}', via=rel
                     )
             statements_read += len(job.statements)
+            self.spark_writes[rel] = sorted(writes)
             self.sources.append(
                 {
                     'input': 'spark',
@@ -2522,14 +3440,145 @@ class Builder:
             self.inputs['spark_jobs'] = len(files)
             self.inputs['spark_statements'] = statements_read
 
+    def free_id(self, ident: str, rel: str) -> str:
+        """``ident`` unless another input or another file has a node with it: a job named like a
+        DAG of Airflow or Dagster, or a job of two bundles, must not become one node."""
+        for candidate in (ident, f'{ident}:databricks', f'{ident}:databricks:{rel}'):
+            existing = self.graph.nodes.get(candidate)
+            if existing is None or (existing.origins == ['spark'] and existing.path == rel):
+                return candidate
+        return f'{ident}:databricks:{rel}'
+
+    def bundle_files(self, known: Any, reference: str, declared_in: str) -> list[str]:
+        """The files of the Spark jobs that a task or library of a bundle names."""
+        try:
+            return list(known.matches(reference, declared_in))
+        except ValueError as error:
+            self.graph.warn(f'spark: {declared_in}: {reference} is not matched: {error}')
+            return []
+
+    def load_bundles(self) -> None:
+        """Databricks asset bundles: each job and pipeline, its tasks, and the tables the notebooks
+        and files they run write."""
+        from konstruct.inputs import bundle
+
+        files = discover_bundle_files(self.config)
+        known = bundle.index(sorted(self.spark_writes))
+        read = 0
+        declared: dict[str, str] = {}
+        runs: list[tuple[str, str, str]] = []
+        for path in files:
+            rel = self.rel_path(path)
+            self.watch(path, found=how_found(self.config, 'bundle', path))
+            try:
+                found = bundle.parse(path, rel)
+            except (OSError, ValueError) as error:
+                self.graph.warn(f'spark: cannot read {rel}: {error}')
+                continue
+            if not found.jobs and not found.pipelines:
+                continue
+            read += 1
+            # The ids a job's tasks have, so that an id another job, pipeline, DAG or file has gives way.
+            dag_ids = {job.name: self.free_id(f'dag.{job.name}', rel) for job in found.jobs}
+            job_tasks = {
+                (job.name, task.key): self.free_id(f'task.{dag_ids[job.name][4:]}.{task.key}', rel)
+                for job in found.jobs
+                for task in job.tasks
+            }
+
+            for pipeline in found.pipelines:
+                # A task of a job named ``pipeline`` has the id a pipeline would: the pipeline gives way.
+                ident = self.free_id(f'task.pipeline.{pipeline.name}', rel)
+                ident = f'{ident}:pipeline' if ident in job_tasks.values() else ident
+                declared[pipeline.name] = ident
+                node = self.graph.add_node(
+                    Node(
+                        id=ident,
+                        kind='task',
+                        name=pipeline.name,
+                        path=rel,
+                        origins=['spark'],
+                        attrs={'orchestrator': 'databricks', 'operator': 'pipeline'},
+                    )
+                )
+                for reference in pipeline.paths:
+                    for match in self.bundle_files(known, reference, rel):
+                        for table in self.spark_writes[match]:
+                            self.graph.add_edge(
+                                node.id, self.relation(table, 'spark').id, 'feeds', origin='spark'
+                            )
+            for job in found.jobs:
+                dag = self.graph.add_node(
+                    Node(
+                        id=dag_ids[job.name],
+                        kind='dag',
+                        name=job.name,
+                        path=rel,
+                        origins=['spark'],
+                        attrs={'orchestrator': 'databricks'},
+                    )
+                )
+                for task in job.tasks:
+                    node = self.graph.add_node(
+                        Node(
+                            id=job_tasks[job.name, task.key],
+                            kind='task',
+                            name=task.key,
+                            path=rel,
+                            origins=['spark'],
+                            attrs={
+                                k: v
+                                for k, v in {
+                                    'dag': job.name,
+                                    'orchestrator': 'databricks',
+                                    'operator': f'{task.kind}_task',
+                                }.items()
+                                if v
+                            },
+                        )
+                    )
+                    self.graph.add_edge(dag.id, node.id, 'runs')
+                    for upstream in task.depends_on:
+                        if (job.name, upstream) in job_tasks:
+                            self.graph.add_edge(job_tasks[job.name, upstream], node.id, 'precedes')
+                        else:
+                            self.graph.warn(
+                                f'spark: {rel}: task {task.key} of {job.name} depends on {upstream}, '
+                                'which the job does not declare'
+                            )
+                    if task.pipeline:
+                        runs.append((node.id, task.pipeline, f'{rel}: task {task.key} of {job.name}'))
+                    if task.path:
+                        for match in self.bundle_files(known, task.path, rel):
+                            for table in self.spark_writes[match]:
+                                self.graph.add_edge(
+                                    node.id, self.relation(table, 'spark').id, 'feeds', origin='spark'
+                                )
+            self.sources.append({'input': 'spark', 'path': rel, 'detail': 'bundle'})
+        # A job may run a pipeline another file of the bundle declares.
+        for task_id, name, where in runs:
+            if name in declared:
+                self.graph.add_edge(task_id, declared[name], 'precedes')
+            else:
+                self.graph.warn(f'spark: {where} runs the pipeline {name}, which the bundle does not declare')
+        if read:
+            self.inputs['spark_bundles'] = read
+
     def load_sql_files(self, projects: list[dbt.DbtProject], used: set[Path]) -> None:
-        files = discover_sql_files(self.config, projects, used)
+        # Spark's files are found once: the SQL reader leaves the pipelines' alone.
+        self.spark_found = discover_spark_files(self.config, projects)
+        files = discover_sql_files(self.config, projects, used, self.spark_found)
         for path in files:
             self.watch(path, found=how_found(self.config, 'sql', path))
             try:
                 text = path.read_text(encoding='utf-8')
             except OSError as error:
                 self.graph.warn(f'sql: cannot read {self.rel_path(path)}: {error}')
+                continue
+            except UnicodeDecodeError:
+                self.graph.warn(
+                    f'sql: cannot read {self.rel_path(path)}: it is not valid UTF-8, so it is skipped'
+                )
                 continue
             rel = self.rel_path(path)
             statements = self.analyse_cached(strip_templating(text), kind='file')
@@ -2552,8 +3601,54 @@ class Builder:
         self.inputs['sql_files'] = len(files)
 
 
+MACRO_SCAN_LIMIT = 1_000_000
+"""The size in bytes beyond which a model's file is not read for the macros its warning names."""
+
 WRITES_ALL = ('select', 'create_table', 'create_view')
 """The kinds of statement whose output columns are all the relation they write has."""
+
+_UNRENDERED = re.compile(r'\bKONSTRUCT_MACRO\(', re.IGNORECASE)
+"""The placeholder the sandbox renders a macro it does not know as."""
+
+
+def _columns_warning(relations: Sequence[str]) -> str:
+    """What says a model's template asked the warehouse for the columns of ``relations``, which
+    Konstruct's sandbox does not have, the first three named and each clipped, as the warning is
+    printed."""
+    shown = [_clipped(r, 200) for r in relations[:3]] + (
+        [f'{len(relations) - 3} more'] if len(relations) > 3 else []
+    )
+    named = shown[0] if len(shown) == 1 else f'{", ".join(shown[:-1])} and {shown[-1]}'
+    return (
+        f'The template asks the warehouse for the columns of {named} (adapter.get_columns_in_relation), '
+        'which Konstruct has none of without the SQL dbt compiled, so the columns it builds from them, '
+        'such as a NULL for each column the relation seems to lack, are unknown'
+    )
+
+
+def _clipped(text: str, limit: int) -> str:
+    """``text``, or its first ``limit`` characters with an ellipsis when it is longer."""
+    return text if len(text) <= limit else text[: limit - 3] + '...'
+
+
+def _macro_warning(placeholder: str, names: list[str]) -> str:
+    """What says a select list holds ``placeholder`` for a macro Konstruct does not know, named
+    when the model's file calls one of ``names``. Each name and the placeholder are clipped, as the
+    warning is printed: a model can call a macro of any name, and the placeholder holds the
+    macro's arguments, such as a whole STRUCT."""
+    names = [_clipped(name, 80) for name in names]
+    placeholder = _clipped(placeholder, 200)
+    known = (
+        f'{names[0]}, a macro Konstruct does not know'
+        if len(names) == 1
+        else f'a macro Konstruct does not know ({", ".join(names[:-1])} or {names[-1]})'
+        if names
+        else 'a macro Konstruct does not know'
+    )
+    return (
+        f'A select list of the SQL holds {placeholder} in place of {known}, which may build columns the SQL '
+        'does not name'
+    )
 
 
 def _bind(graph: Graph, ref: str) -> tuple[Node | None, str | None]:
@@ -2617,6 +3712,40 @@ def _similar_columns(graph: Graph, ref: str, limit: int = 3) -> list[str]:
     return found[:limit]
 
 
+def _fills_null(expression: str, dialect: str | None) -> bool:
+    """Whether a canonical expression is a NULL a template writes for a column it cannot find, or
+    is built from such NULLs alone: the NULL, cast or not, is the whole value, or sits under casts
+    and parentheses (``CAST((CAST(NULL AS TIMESTAMP)) AS TIMESTAMP)``), or the expression
+    coalesces, trims or concatenates values of which one is a NULL so cast
+    (``COALESCE(CAST(NULL AS BOOLEAN), FALSE)``). A NULL the SQL writes in any other place, as in
+    ``COALESCE(NULL, 5)``, ``x IS NULL`` or a ``CASE``, keeps the expression a constant.
+
+    Only an expression that names NULL is parsed, so a build reads the few columns this is for."""
+    if 'NULL' not in expression.upper():
+        return False
+    import sqlglot
+
+    try:
+        return _filled(sqlglot.parse_one(expression, read=dialect), cast=True)
+    except PARSE_ERRORS:
+        return False
+
+
+def _filled(node: exp.Expr, *, cast: bool) -> bool:
+    """:func:`_fills_null` of a parsed expression; ``cast`` when a bare NULL here stands for a
+    column (the whole value, or under a cast)."""
+    from sqlglot import exp
+
+    node = node.unnest()
+    if isinstance(node, exp.Null):
+        return cast
+    if isinstance(node, exp.Cast):  # TryCast included
+        return _filled(node.this, cast=True)
+    if isinstance(node, (exp.Coalesce, exp.Trim, exp.Concat, exp.ConcatWs, exp.DPipe)):
+        return any(_filled(arg, cast=False) for arg in node.iter_expressions())
+    return False
+
+
 def _filter_columns(sql: str, dialect: str | None) -> list[tuple[str | None, str]] | None:
     """(table, column) pairs a required filter reads, or None if it is not valid SQL."""
     import sqlglot
@@ -2661,6 +3790,10 @@ def _selected_assets(
     return list(dict.fromkeys(chosen))
 
 
+MAX_WATCHED = 100_000
+"""The most files an untrusted project's build notes to tell when the graph is out of date: a
+repository with countless files would otherwise fill graph.json and graph.html with them."""
+
 PARALLEL_MINIMUM = 64
 """Fewer models than this to analyse are analysed in the build's own process."""
 
@@ -2685,7 +3818,7 @@ def _workers() -> int:
 
 
 def _analyse_model(
-    job: tuple[str, str | None, dict[str, Any], str | None, str | None, str | None, list[str]],
+    job: tuple[str, str | None, dict[str, Any], str | None, str | None, str | None, list[str], str],
 ) -> Any:
     """One model's lineage as plain data, in the build's own process."""
     from konstruct.engine import worker
@@ -2716,8 +3849,6 @@ class _Workers:
         import tempfile
         from concurrent.futures import ThreadPoolExecutor
 
-        import orjson
-
         if self.failed:
             return None
         try:
@@ -2741,16 +3872,22 @@ class _Workers:
 
             def run(index: int) -> list[Any]:
                 process = self.processes[index]
-                process.stdin.write(orjson.dumps(chunks[index]) + b'\n')
+                process.stdin.write(jsonio.dumps(chunks[index]).encode() + b'\n')
                 process.stdin.flush()
                 line = process.stdout.readline()
                 if not line:
                     raise OSError('a worker stopped')
-                result: list[Any] = orjson.loads(line)
+                result: list[Any] = jsonio.loads(line)
                 return result
 
             with ThreadPoolExecutor(max_workers=count) as threads:
-                parts = list(threads.map(run, range(count)))
+                try:
+                    parts = list(threads.map(run, range(count)))
+                except BaseException:
+                    # The build was stopped (Ctrl-C, or the time allowed ran out) while the
+                    # workers run: stop them now rather than wait for their batches.
+                    self.kill()
+                    raise
             if [len(p) for p in parts] != [len(c) for c in chunks]:
                 raise ValueError('a worker returned the wrong number of results')
         except (OSError, ValueError) as error:
@@ -2762,6 +3899,12 @@ class _Workers:
         for index, part in enumerate(parts):
             results[index::count] = part
         return results
+
+    def kill(self) -> None:
+        """Stop the workers at once, mid-batch."""
+        for process in self.processes:
+            process.kill()
+        self.close()
 
     def close(self) -> None:
         for process in self.processes:
@@ -2904,7 +4047,11 @@ def merge_repository(
     except UntrustedConfig as error:
         # Name the repository: its konstruct.toml is not the one the user ran Konstruct on.
         raise UntrustedConfig(f'repositories: {os.path.relpath(path, config.root)}: {error}') from error
-    sub_config.override(**config.options)
+    # dbt's vars are one invocation's: those this build reads its own dbt projects with ([dbt]
+    # vars with --vars over them) go over the repository's own, as they do in a base built from
+    # a commit, whose own [dbt] vars go under the --vars graph.json records
+    # (konstruct.inputs.dbt.built_vars).
+    sub_config.override(**{**config.options, 'vars': config.dbt_vars})
     builder = Builder(sub_config, update=update)
     other = builder.run()
     builder.cache.save()
@@ -2943,6 +4090,11 @@ def merge_repository(
     read = {n.id for n in shared_relations if not n.path and graph.nodes[n.id].path}
     for node in shared_relations:
         existing = graph.nodes[node.id]
+        known, theirs = existing.attrs.get('listing'), node.attrs.get('listing')
+        if known is not None and theirs is not None and known != theirs:
+            # Two repositories list one relation differently: neither list is the relation's.
+            existing.attrs['listing'] = []
+            node.attrs['listing'] = []
         if node.path and existing.path and node.relation:
             first = existing.attrs.get('repository') or 'this project'
             graph.warn(
@@ -2983,6 +4135,11 @@ def merge_repository(
     for file, found in (seen_files(other.meta) or {}).items():
         seen.setdefault(moved(file), found)
     graph.meta['watched_files'] = watched_files(seen)
+    if left_out := [
+        *graph.meta.get('watched_links_outside', []),
+        *map(moved, other.meta.get('watched_links_outside', [])),
+    ]:
+        graph.meta['watched_links_outside'] = sorted(set(left_out))[:MAX_WATCHED]
     # Each repository's folders under the main root; its exclude patterns stay its own, matched
     # from its own root.
     graph.meta['watched_siblings'] = sorted(
@@ -3074,8 +4231,15 @@ def bind_across_repositories(graph: Graph, wheres: dict[str, str]) -> None:
 _FILTER_MISSING = re.compile(r": required filter .+ reads '(.+?)', which does not exist$")
 
 
-def build(config: Config, *, update: bool = False) -> BuildResult:
-    """Build the graph for ``config`` and write ``graph.json``, ``REPORT.md``, ``graph.html``, ``ontology.yml`` and ``explain.json``; :meth:`konstruct.Project.build` is the usual way in."""
+def build(config: Config, *, update: bool = False, conflicts: bool = False) -> BuildResult:
+    """Build the graph for ``config`` and write ``graph.json``, ``REPORT.md``, ``graph.html``, ``ontology.yml``, ``BRIEF.md`` and ``explain.json``; :meth:`konstruct.Project.build` is the usual way in.
+
+    ``conflicts`` looks for conflicts among the findings REPORT.md opens with, as ``konstruct
+    build`` does to print them; it compares every pair of candidate columns, so a build for the
+    Python API leaves it out.
+
+    A build writes nothing but its output directory: the copies of the brief ``konstruct install``
+    gives coding agents are refreshed by running it again."""
     from konstruct.outputs.html import viewer_data, write_html, write_viewer_data
     from konstruct.outputs.report import write_report
     from konstruct.semantics.ontology import derive as derive_ontology
@@ -3112,31 +4276,50 @@ def build(config: Config, *, update: bool = False) -> BuildResult:
         if rule.name not in ('bound-columns-exist', 'approved-terms-are-owned'):
             for violation in rule.violations:
                 graph.warn(f'ontology: {violation}')
+    brief = None
+    if config.report:
+        from konstruct.outputs.brief import render as render_brief
+
+        brief = render_brief(graph, ontology)
     # The viewer's data, for graph.html and for explain.json, which `konstruct serve` sends the
     # page; written before graph.json, since the server reloads both when graph.json changes.
     data = viewer_data(graph, config.out_dir, builder.cache.quiet(), ontology) if config.html else None
     explain_path = write_viewer_data(data, config.out_dir / 'explain.json') if data is not None else None
     graph.meta['build_seconds'] = round(time.perf_counter() - started, 2)
-    log.info('writing graph.json, REPORT.md, graph.html, ontology.yml and explain.json')
+    log.info('writing graph.json, REPORT.md, graph.html, ontology.yml, BRIEF.md and explain.json')
     graph.write(graph_path)
     outputs = [graph_path]
-    if config.report:
-        outputs.append(write_report(graph, config.out_dir / 'REPORT.md'))
-    if data is not None:
-        outputs.append(write_html(graph, config.out_dir / 'graph.html', data=data))
-    if config.report:
-        outputs.append(ontology.write(config.out_dir / 'ontology.yml'))
-    if explain_path is not None:
-        outputs.append(explain_path)
-    # An output this build does not write, left by an earlier one, would describe another graph.
+    # An output this build does not write, left by an earlier one, would describe another graph,
+    # and the findings would point at it.
     for name, written in (
         ('REPORT.md', config.report),
         ('ontology.yml', config.report),
+        ('BRIEF.md', config.report),
         ('graph.html', config.html),
         ('explain.json', config.html),
     ):
         if not written:
             (config.out_dir / name).unlink(missing_ok=True)
+    # graph.html first: the findings end by opening it, once it is there.
+    page = write_html(graph, config.out_dir / 'graph.html', data=data) if data is not None else None
+    leads = None
+    if config.report:
+        from konstruct.analysis.findings import point_at, top_findings
+
+        leads = top_findings(graph, config.out_dir, config.root, conflicts=conflicts)
+        point_at(leads, graph_path, config.repository is not None)
+        outputs.append(write_report(graph, config.out_dir / 'REPORT.md', leads))
+    if page is not None:
+        outputs.append(page)
+    if config.report:
+        outputs.append(ontology.write(config.out_dir / 'ontology.yml'))
+    if brief is not None:
+        from konstruct.outputs.brief import FILE as BRIEF
+
+        jsonio.write_text(config.out_dir / BRIEF, brief)
+        outputs.append(config.out_dir / BRIEF)
+    if explain_path is not None:
+        outputs.append(explain_path)
     builder.cache.save()
     return BuildResult(
         graph=graph,
@@ -3145,6 +4328,7 @@ def build(config: Config, *, update: bool = False) -> BuildResult:
         cache_hits=builder.cache.hits + sum(o.cache.hits for o in others),
         cache_misses=builder.cache.misses + sum(o.cache.misses for o in others),
         inputs=_total_inputs([builder, *others]),
+        findings=leads,
     )
 
 

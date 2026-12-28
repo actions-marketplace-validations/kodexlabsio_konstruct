@@ -72,6 +72,17 @@ impl Tape {
     ///
     /// The first problem in the document, by position.
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_as(bytes, false)
+    }
+
+    /// Like [`Tape::parse`], but reads what Python's `json.loads` reads and orjson does not: `NaN`,
+    /// `Infinity` and `-Infinity`, and numbers too large for a float, which are infinite. dbt writes
+    /// its artefacts with Python's `json`, which writes them.
+    pub fn parse_python(bytes: &[u8]) -> Result<Self, Error> {
+        Self::parse_as(bytes, true)
+    }
+
+    fn parse_as(bytes: &[u8], python: bool) -> Result<Self, Error> {
         if bytes.len() > MAX_LEN {
             return Err(Error {
                 message: "the document is larger than 2 GiB",
@@ -85,6 +96,7 @@ impl Tape {
             next: 0,
             entries: Vec::with_capacity(found.positions.len()),
             open: Vec::new(),
+            python,
         };
         let mut first = parser.document().err();
         let mut consider = |error: Error| {
@@ -160,7 +172,12 @@ impl<'a> Doc<'a> {
 
     /// The (key, value) tape indexes of an object's members, in order.
     pub fn members(self, object: usize) -> impl Iterator<Item = (usize, usize)> + 'a {
-        let end = self.entries[object].aux as usize;
+        // A value of another kind has no members, whatever its entry holds.
+        let end = if self.kind(object) == Kind::Object {
+            self.entries[object].aux as usize
+        } else {
+            object + 1
+        };
         let mut at = object + 1;
         std::iter::from_fn(move || {
             (at < end).then(|| {
@@ -173,7 +190,11 @@ impl<'a> Doc<'a> {
 
     /// The tape indexes of an array's items, in order.
     pub fn items(self, array: usize) -> impl Iterator<Item = usize> + 'a {
-        let end = self.entries[array].aux as usize;
+        let end = if self.kind(array) == Kind::Array {
+            self.entries[array].aux as usize
+        } else {
+            array + 1
+        };
         let mut at = array + 1;
         std::iter::from_fn(move || {
             (at < end).then(|| {
@@ -195,16 +216,28 @@ impl<'a> Doc<'a> {
         self.entries[string].aux & FLAG != 0
     }
 
+    /// The UTF-8 of a string's text, which the parse checked.
+    pub fn utf8(self, string: usize) -> Cow<'a, [u8]> {
+        let raw = self.raw(string);
+        if !self.escaped(string) {
+            return Cow::Borrowed(raw);
+        }
+        let mut text = Vec::with_capacity(raw.len());
+        unescape(raw, Some(&mut text)).expect("escapes checked when parsed");
+        Cow::Owned(text)
+    }
+
     /// A string's text.
     pub fn text(self, string: usize) -> Cow<'a, str> {
-        let raw = self.raw(string);
-        if self.escaped(string) {
-            let mut text = String::with_capacity(raw.len());
-            unescape(raw, Some(&mut text)).expect("escapes checked when parsed");
-            Cow::Owned(text)
-        } else {
-            // The document is valid UTF-8 and quotes are ASCII, so this is too.
-            Cow::Borrowed(std::str::from_utf8(raw).expect("UTF-8 checked when parsed"))
+        // Checked whole, rather than piece by piece between the escapes. The document is valid
+        // UTF-8 and quotes are ASCII, so this is too.
+        match self.utf8(string) {
+            Cow::Borrowed(raw) => {
+                Cow::Borrowed(std::str::from_utf8(raw).expect("UTF-8 checked when parsed"))
+            }
+            Cow::Owned(text) => {
+                Cow::Owned(String::from_utf8(text).expect("UTF-8 checked when parsed"))
+            }
         }
     }
 
@@ -217,6 +250,15 @@ impl<'a> Doc<'a> {
         } else {
             self.raw(value) == expected.as_bytes()
         }
+    }
+
+    /// A number's text, and whether it is an integer as written (no fraction or exponent), which
+    /// may be larger than 64 bits.
+    pub fn number_text(self, number: usize) -> (&'a str, bool) {
+        let entry = self.entries[number];
+        let end = (entry.aux & !FLAG) as usize;
+        let text = std::str::from_utf8(&self.bytes[entry.at as usize..end]).expect("ASCII digits");
+        (text, entry.aux & FLAG == 0)
     }
 
     pub fn number(self, number: usize) -> Number {
@@ -235,9 +277,9 @@ impl<'a> Doc<'a> {
     }
 }
 
-/// Checks the escapes in a string's `raw` bytes and, given `out`, appends the text they stand
-/// for. On a bad escape returns the offset of its backslash.
-fn unescape(raw: &[u8], mut out: Option<&mut String>) -> Result<(), usize> {
+/// Checks the escapes in a string's `raw` bytes and, given `out`, appends the UTF-8 of the text
+/// they stand for. On a bad escape returns the offset of its backslash.
+fn unescape(raw: &[u8], mut out: Option<&mut Vec<u8>>) -> Result<(), usize> {
     fn hex(raw: &[u8], at: usize) -> Option<u32> {
         let digits = raw.get(at..at + 4)?;
         let text = std::str::from_utf8(digits).ok()?;
@@ -247,10 +289,9 @@ fn unescape(raw: &[u8], mut out: Option<&mut String>) -> Result<(), usize> {
         u32::from_str_radix(text, 16).ok()
     }
     let mut from = 0;
-    while let Some(found) = raw[from..].iter().position(|&b| b == b'\\') {
-        let slash = from + found;
+    while let Some(slash) = backslash(raw, from) {
         if let Some(out) = out.as_deref_mut() {
-            out.push_str(std::str::from_utf8(&raw[from..slash]).map_err(|_| slash)?);
+            out.extend_from_slice(&raw[from..slash]);
         }
         // A backslash is never last: it would have escaped the closing quote.
         let (character, length) = match raw[slash + 1] {
@@ -283,14 +324,36 @@ fn unescape(raw: &[u8], mut out: Option<&mut String>) -> Result<(), usize> {
             _ => return Err(slash),
         };
         if let Some(out) = out.as_deref_mut() {
-            out.push(character);
+            out.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
         }
         from = slash + length;
     }
     if let Some(out) = out {
-        out.push_str(std::str::from_utf8(&raw[from..]).map_err(|_| from)?);
+        out.extend_from_slice(&raw[from..]);
     }
     Ok(())
+}
+
+/// The offset of the first backslash in `raw` at or after `from`. Strings are long between their
+/// escapes (SQL with a `\n` on each line), so eight bytes are looked at a time: in a word read
+/// least significant byte first, `(w - 0x0101..) & !w & 0x8080..` on `w` with each backslash made
+/// zero marks the first of them exactly at its lowest set bit.
+fn backslash(raw: &[u8], from: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let mut at = from;
+    while let Some(chunk) = raw.get(at..at + 8) {
+        let word =
+            u64::from_le_bytes(chunk.try_into().expect("eight bytes")) ^ (ONES * u64::from(b'\\'));
+        let found = word.wrapping_sub(ONES) & !word & (ONES << 7);
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    raw[at.min(raw.len())..]
+        .iter()
+        .position(|&b| b == b'\\')
+        .map(|n| at + n)
 }
 
 /// Whether a scalar may end before the byte at `at`: whitespace, a structural character, a
@@ -309,6 +372,8 @@ struct Parser<'a> {
     entries: Vec<Entry>,
     /// The tape indexes of the objects and arrays not yet closed, innermost last.
     open: Vec<usize>,
+    /// Python's `json` dialect: `NaN`, `Infinity`, `-Infinity` and numbers beyond a float.
+    python: bool,
 }
 
 /// What the grammar expects next.
@@ -376,6 +441,7 @@ impl Parser<'_> {
                             self.number(at)?;
                             Expect::AfterValue
                         }
+                        b'N' | b'I' if self.python => self.constant(at)?,
                         b't' => self.literal(at, b"true")?,
                         b'f' => self.literal(at, b"false")?,
                         b'n' => self.literal(at, b"null")?,
@@ -491,7 +557,29 @@ impl Parser<'_> {
         Ok(Expect::AfterValue)
     }
 
+    /// `NaN`, `Infinity` or `-Infinity`, as a number.
+    fn constant(&mut self, at: usize) -> Result<Expect, Error> {
+        let rest = &self.bytes[at..];
+        let word = [&b"NaN"[..], b"Infinity", b"-Infinity"]
+            .into_iter()
+            .find(|word| rest.starts_with(word));
+        match word {
+            Some(word) if delimits(self.bytes, at + word.len()) => {
+                self.push(at, (at + word.len()) | FLAG as usize);
+                self.next += 1;
+                Ok(Expect::AfterValue)
+            }
+            _ => Err(Error {
+                message: "expected a value",
+                at,
+            }),
+        }
+    }
+
     fn number(&mut self, at: usize) -> Result<(), Error> {
+        if self.python && self.bytes[at..].starts_with(b"-Infinity") {
+            return self.constant(at).map(|_| ());
+        }
         let bytes = self.bytes;
         let digit = |p: usize| bytes.get(p).is_some_and(u8::is_ascii_digit);
         let digits = |mut p: usize| -> Result<usize, Error> {
@@ -507,14 +595,17 @@ impl Parser<'_> {
             Ok(p)
         };
         let mut p = at + usize::from(bytes[at] == b'-');
+        let whole_start = p;
         let leading_zero = bytes.get(p) == Some(&b'0');
         p = if leading_zero { p + 1 } else { digits(p)? };
+        let whole = p - whole_start;
         let mut fraction = false;
         if bytes.get(p) == Some(&b'.') {
             fraction = true;
             p = digits(p + 1)?;
         }
-        if matches!(bytes.get(p), Some(b'e' | b'E')) {
+        let exponent = matches!(bytes.get(p), Some(b'e' | b'E'));
+        if exponent {
             fraction = true;
             p += 1;
             if matches!(bytes.get(p), Some(b'+' | b'-')) {
@@ -530,9 +621,13 @@ impl Parser<'_> {
             };
             return Err(Error { message, at: p });
         }
-        let text = std::str::from_utf8(&bytes[at..p]).expect("ASCII digits");
-        let integer = !fraction && (text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok());
-        if !integer && text.parse::<f64>().is_ok_and(f64::is_infinite) {
+        // Only a number with an exponent, or with at least 309 digits before any point, can be
+        // beyond the largest float (1.8e308), so only such a number is read here.
+        let text = || std::str::from_utf8(&bytes[at..p]).expect("ASCII digits");
+        if !self.python
+            && (exponent || whole >= 309)
+            && text().parse::<f64>().is_ok_and(f64::is_infinite)
+        {
             return Err(Error {
                 message: "number out of range",
                 at,
@@ -600,6 +695,62 @@ mod tests {
     }
 
     #[test]
+    fn members_and_items_of_a_value_of_another_kind_are_none() {
+        let text = br#"{"a": "model", "b": [1], "c": {"d": 1}, "e": 5}"#;
+        let tape = Tape::parse(text).unwrap();
+        let doc = tape.doc(text);
+        let values: Vec<usize> = doc.members(0).map(|(_, v)| v).collect();
+        for value in &values {
+            let kind = doc.kind(*value);
+            assert_eq!(
+                doc.items(*value).count(),
+                if kind == Kind::Array { 1 } else { 0 }
+            );
+            assert_eq!(
+                doc.members(*value).count(),
+                if kind == Kind::Object { 1 } else { 0 }
+            );
+        }
+        assert_eq!(doc.items(0).count(), 0);
+        assert_eq!(doc.number_text(values[3]), ("5", true));
+    }
+
+    #[test]
+    fn items_and_members_of_a_scalar_are_empty() {
+        let text = br#"[null, true, false, 1.5, "text", {}, []]"#;
+        let tape = Tape::parse(text).unwrap();
+        let doc = tape.doc(text);
+        let all: Vec<usize> = doc.items(0).collect();
+        assert_eq!(all.len(), 7);
+        for value in &all[..5] {
+            assert_eq!(doc.items(*value).count(), 0);
+            assert_eq!(doc.members(*value).count(), 0);
+        }
+        // An array has no members and an object no items, however empty.
+        assert_eq!(doc.members(all[6]).count(), 0);
+        assert_eq!(doc.items(all[5]).count(), 0);
+        assert_eq!(doc.members(0).count(), 0);
+    }
+
+    #[test]
+    fn python_reads_nan_infinity_and_numbers_beyond_a_float() {
+        let text = br#"[NaN, Infinity, -Infinity, 1e999, -1e999, 2]"#;
+        assert!(Tape::parse(text).is_err());
+        let tape = Tape::parse_python(text).unwrap();
+        let doc = tape.doc(text);
+        let numbers: Vec<Number> = doc.items(0).map(|i| doc.number(i)).collect();
+        assert!(matches!(numbers[0], Number::Float(n) if n.is_nan()));
+        assert_eq!(numbers[1], Number::Float(f64::INFINITY));
+        assert_eq!(numbers[2], Number::Float(f64::NEG_INFINITY));
+        assert_eq!(numbers[3], Number::Float(f64::INFINITY));
+        assert_eq!(numbers[4], Number::Float(f64::NEG_INFINITY));
+        assert_eq!(numbers[5], Number::Int(2));
+        for bad in ["NaNx", "Infinit", "-Inf", "nan", "[NaN NaN]"] {
+            assert!(Tape::parse_python(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn errors_name_the_first_problem() {
         for (text, message, at) in [
             ("", "expected a value", 0),
@@ -656,6 +807,53 @@ mod tests {
                 at: MAX_DEPTH
             }
         );
+    }
+
+    #[test]
+    fn the_first_backslash_is_found_wherever_it_is() {
+        // Bytes that differ from a backslash by one bit, and 0x80 and above, beside it.
+        let others = [b'a', 0x5d, 0x5b, 0x1c, 0xdc, 0x80, 0xff, 0x00, 0x01];
+        for len in 0..40 {
+            for at in 0..=len {
+                for &other in &others {
+                    let mut raw = vec![other; len];
+                    if at < len {
+                        raw[at] = b'\\';
+                        if at + 1 < len {
+                            raw[at + 1] = b'\\';
+                        }
+                    }
+                    for from in 0..=len {
+                        let expected = raw[from..]
+                            .iter()
+                            .position(|&b| b == b'\\')
+                            .map(|n| from + n);
+                        assert_eq!(backslash(&raw, from), expected, "{raw:?} {from}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_numbers_beyond_the_largest_float_are_out_of_range() {
+        let max = "17976931348623157".to_owned() + &"0".repeat(292);
+        let beyond = "2".to_owned() + &"0".repeat(308);
+        for (text, ok) in [
+            (max.clone(), true),
+            (format!("-{max}.5"), true),
+            (beyond.clone(), false),
+            (format!("-{beyond}"), false),
+            (format!("{beyond}.0"), false),
+            ("9".repeat(308), true),
+            ("1.8e308".to_owned(), false),
+            ("1.7e308".to_owned(), true),
+            ("0.0e999999".to_owned(), true),
+            ("1e-999999".to_owned(), true),
+        ] {
+            assert_eq!(Tape::parse(text.as_bytes()).is_ok(), ok, "{text}");
+            assert!(Tape::parse_python(text.as_bytes()).is_ok(), "{text}");
+        }
     }
 
     #[test]

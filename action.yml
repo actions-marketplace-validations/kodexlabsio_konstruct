@@ -1,5 +1,5 @@
 name: Konstruct lineage review
-description: Review dbt, SQL and DAG changes on pull requests column by column, and fail those that remove a column still read downstream.
+description: Review dbt, SQL and DAG changes on pull requests by what they do to the meaning of business numbers, and fail those that remove a column still read downstream.
 author: Kodex Labs
 branding:
   icon: share-2
@@ -32,6 +32,20 @@ inputs:
       to the review.
     required: false
     default: "false"
+  gate-only-new:
+    description: >-
+      With `gate`, fail only on what the pull request brings: a conflicting definition the base
+      has as well is listed as not counted (`konstruct gate --only-new`). By default every finding
+      fails it, as `konstruct gate` does.
+    required: false
+    default: "false"
+  gate-name-only-listed:
+    description: >-
+      With `gate`, list a conflicting pair of columns that share only a name rather than fail on
+      it (`konstruct gate --name-only-listed`), unless both are sums or averages of amounts of one
+      name. By default every such pair fails it, as `konstruct gate` does.
+    required: false
+    default: "false"
   build-args:
     description: >-
       Arguments for `konstruct build`. The default reads no warehouse and never runs dbt, so no
@@ -39,6 +53,33 @@ inputs:
       committed dbt artefacts, Konstruct's own sandboxed rendering of dbt models, and the SQL.
     required: false
     default: "--no-warehouse --no-dbt"
+  effect:
+    description: >-
+      What the comment's data effect runs on: `seeds` builds, in a private temporary directory, a
+      DuckDB file for the base and one for the head from the project's dbt seeds, with the measured
+      models and every dbt model on their way built on them by Konstruct's own sandboxed rendering;
+      a seed is read only when it is a regular file in the project with no link on its path. A path
+      to a DuckDB file inside the workspace is a sample without secrets; `none` leaves the data
+      effect out, and the comment gives the command that would work it out. Anything else is
+      refused. Each change is run read-only, through `konstruct verify`.
+    required: false
+    default: "none"
+  effect-warehouse:
+    description: >-
+      A warehouse reached with secrets for the data effect, in place of `effect`: `snowflake`,
+      `bigquery`, `databricks` or `trino` for the one the profile names, or a Postgres URL. The
+      comment can show values the warehouse holds, and the pull request decides the SQL that
+      reads them, so it is used only with `trusted-warehouse: true`, and only on push,
+      workflow_dispatch and merge_group runs and on pull requests from this repository's own
+      branches.
+    required: false
+    default: ""
+  trusted-warehouse:
+    description: >-
+      Allow `effect-warehouse`. Set it only where everyone who can push a branch to this repository
+      may read what the warehouse's credentials reach.
+    required: false
+    default: "false"
   extras:
     description: Konstruct extras to install, for example `snowflake` or `bigquery,databricks`.
     required: false
@@ -53,6 +94,9 @@ inputs:
     default: ${{ github.token }}
 
 outputs:
+  unknown:
+    description: Number of changed models something reads that could be read at the base (or are new) but not at the head, on which `fail-on-breaking` fails too.
+    value: ${{ steps.diff.outputs.unknown }}
   breaking:
     description: Number of breaking changes.
     value: ${{ steps.diff.outputs.breaking }}
@@ -68,16 +112,31 @@ outputs:
   json:
     description: Path to the review as JSON.
     value: ${{ steps.diff.outputs.json }}
+  meaning:
+    description: Number of business numbers whose meaning the change alters.
+    value: ${{ steps.review.outputs.meaning }}
+  declared:
+    description: Number of them the project declares (a business term, a definition, a semantic-layer metric or a number a dashboard reads), which the comment's first line is about.
+    value: ${{ steps.review.outputs.declared }}
+  departs:
+    description: Number of them whose approved definition the change departs from.
+    value: ${{ steps.review.outputs.departs }}
+  comment:
+    description: Path to the pull request comment, as markdown.
+    value: ${{ steps.review.outputs.comment }}
+  comment-json:
+    description: Path to the meaning review the comment shows, as JSON.
+    value: ${{ steps.review.outputs.json }}
 
 runs:
   using: composite
   steps:
-    - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+    - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         python-version: ${{ inputs.python-version }}
 
     # Installing Konstruct compiles its Rust core, with this toolchain rather than the runner's.
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
       with:
         toolchain: stable
 
@@ -137,15 +196,19 @@ runs:
         konstruct diff ${base:+--base "$base"} --format markdown --json-file "$json" -q > "$report"
         status=$?
         set -e
-        if [ ! -f "$json" ]; then
+        if [ "$status" -ne 0 ] || [ ! -f "$json" ]; then
           echo "::error::konstruct diff failed (exit status ${status})"
           cat "$report"
           exit 1
         fi
         breaking=$(jq '.breaking | length' "$json")
+        # A changed model something reads that the head made unreadable, or a new one, may remove a
+        # column; one unread at the base as well was not known to keep it before the change either.
+        unknown=$(jq '[.relations[] | select(.read and ((.unread // {}) | has("head") and (has("base") | not)))] | length' "$json")
         summary=$(jq -r '.summary' "$json")
         {
           echo "breaking=${breaking}"
+          echo "unknown=${unknown}"
           echo "summary=${summary}"
           echo "report=${report}"
           echo "json=${json}"
@@ -164,6 +227,8 @@ runs:
         INPUT_BASE: ${{ inputs.base }}
         BASE_REF: ${{ github.base_ref }}
         REPORT: ${{ steps.diff.outputs.report }}
+        ONLY_NEW: ${{ inputs.gate-only-new }}
+        NAME_ONLY: ${{ inputs.gate-name-only-listed }}
       run: |
         base="$INPUT_BASE"
         if [ -z "$base" ] && [ -n "$BASE_REF" ]; then
@@ -173,7 +238,16 @@ runs:
         rm -f "$json"
         # The graph was built in the step before, with `build-args`; the gate uses it as it is.
         set +e
-        konstruct gate ${base:+--base "$base"} --no-update --format markdown --json-file "$json" -q > "${RUNNER_TEMP}/konstruct-gate.md"
+        # A conflicting definition the base has as well is not this change's to fix, and a pair of
+        # columns that share only a name is listed rather than failed on.
+        new=()
+        if [ "$ONLY_NEW" = "true" ]; then
+          new=(--only-new)
+        fi
+        if [ "$NAME_ONLY" = "true" ]; then
+          new+=(--name-only-listed)
+        fi
+        konstruct gate ${base:+--base "$base"} --no-update "${new[@]}" --format markdown --json-file "$json" -q > "${RUNNER_TEMP}/konstruct-gate.md"
         set -e
         if [ ! -f "$json" ]; then
           echo "::error::konstruct gate failed to run"
@@ -182,6 +256,7 @@ runs:
         fi
         { echo; cat "${RUNNER_TEMP}/konstruct-gate.md"; } >> "$REPORT"
         { echo; cat "${RUNNER_TEMP}/konstruct-gate.md"; } >> "$GITHUB_STEP_SUMMARY"
+        echo "json=${json}" >> "$GITHUB_OUTPUT"
         if [ "$(jq -r '.passed' "$json")" = "true" ]; then
           echo "gate=passed" >> "$GITHUB_OUTPUT"
         else
@@ -196,19 +271,138 @@ runs:
           ' "$json"
         fi
 
+    - name: Review the meaning
+      id: review
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        BASE_REF: ${{ github.base_ref }}
+        EFFECT: ${{ inputs.effect }}
+        EFFECT_WAREHOUSE: ${{ inputs.effect-warehouse }}
+        TRUSTED: ${{ inputs.trusted-warehouse }}
+        EVENT: ${{ github.event_name }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        REPO: ${{ github.repository }}
+        REPORT: ${{ steps.diff.outputs.report }}
+        GATE_JSON: ${{ steps.gate.outputs.json }}
+      run: |
+        base="$INPUT_BASE"
+        if [ -z "$base" ] && [ -n "$BASE_REF" ]; then
+          base="origin/${BASE_REF}"
+        fi
+        # The pull request writes the SQL the data effect runs, and the comment shows what it
+        # returns: a warehouse with secrets is for runs on branches whose authors may read it all.
+        data=()
+        if [ -n "$EFFECT_WAREHOUSE" ]; then
+          if [ "$TRUSTED" != "true" ]; then
+            echo "::error::effect-warehouse needs trusted-warehouse: true, as the comment can show what it holds"
+            exit 1
+          fi
+          case "$EVENT" in
+            push | workflow_dispatch | merge_group) trusted=true ;;
+            pull_request) trusted=$([ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" = "$REPO" ] && echo true || echo false) ;;
+            *) trusted=false ;;
+          esac
+          if [ "$trusted" != "true" ]; then
+            echo "::error::effect-warehouse is used only on push, workflow_dispatch and merge_group runs and on pull requests from this repository's own branches, not on a ${EVENT} run from ${HEAD_REPO:-elsewhere}"
+            exit 1
+          fi
+          data=(--warehouse "$EFFECT_WAREHOUSE")
+        else
+          case "$EFFECT" in
+            none | "") ;;
+            seeds) data=(--seeds) ;;
+            *.duckdb)
+              # A sample in the workspace, never a link or a file elsewhere on the runner.
+              workspace="$(realpath "${GITHUB_WORKSPACE:-$PWD}")"
+              found="$(realpath -e -- "$EFFECT" 2>/dev/null || true)"
+              if [ -L "$EFFECT" ] || [ ! -f "$EFFECT" ] || [ "${found#"$workspace"/}" = "$found" ]; then
+                echo "::error::effect must be seeds, none or a DuckDB file inside the workspace; ${EFFECT} is not"
+                exit 1
+              fi
+              data=(--warehouse "$found") ;;
+            *)
+              echo "::error::effect must be seeds, none or a DuckDB file inside the workspace; a warehouse with secrets goes in effect-warehouse"
+              exit 1 ;;
+          esac
+        fi
+        report="${RUNNER_TEMP}/konstruct-review.md"
+        comment="${RUNNER_TEMP}/konstruct-comment.md"
+        json="${RUNNER_TEMP}/konstruct-review.json"
+        rm -f "$json" "$comment"
+        # The comment is the review within 10,000 characters, with the gate's findings after it,
+        # cut by Konstruct where it knows the markdown's structure; the job summary holds it all.
+        posted=(--comment "$comment" --summary-url "${GITHUB_SERVER_URL:-https://github.com}/${REPO}/actions/runs/${GITHUB_RUN_ID:-0}")
+        if [ -f "$GATE_JSON" ]; then
+          posted+=(--gate "$GATE_JSON")
+        fi
+        set +e
+        if [ ${#data[@]} -gt 0 ] && [ -n "$base" ]; then
+          konstruct verify --effect --base "$base" "${data[@]}" --format markdown --json-file "$json" "${posted[@]}" -q > "$report"
+        else
+          konstruct review ${base:+--base "$base"} --format markdown --json-file "$json" "${posted[@]}" -q > "$report"
+        fi
+        status=$?
+        set -e
+        if [ "$status" -ne 0 ] || [ ! -f "$json" ] || [ ! -f "$comment" ]; then
+          # The column-level review still stands: a review that fails does not fail the check.
+          echo "::warning::konstruct review failed (exit status ${status}); the comment shows the column-level review"
+          { cat "$report"; echo; } >&2
+          failed="**Konstruct could not review what this change does to business numbers** (exit status ${status})"
+          {
+            echo "${failed}; the column-level review follows."
+            echo
+            cat "$REPORT"
+          } > "$report"
+          # Never cut here, where the markdown's structure is not known: past 10,000 characters the
+          # comment says where the column-level review is instead.
+          if [ "$(wc -m < "$report")" -le 10000 ]; then
+            cp "$report" "$comment"
+          else
+            echo "${failed}; the column-level review is in the [job summary](${GITHUB_SERVER_URL:-https://github.com}/${REPO}/actions/runs/${GITHUB_RUN_ID:-0})." > "$comment"
+          fi
+          echo '{"quiet": false, "changes": [], "failed": true}' > "$json"
+        fi
+        {
+          echo "meaning=$(jq '[.changes[]] | length' "$json")"
+          echo "declared=$(jq '[.changes[] | select(.declared)] | length' "$json")"
+          echo "departs=$(jq '[.changes[] | select(.departs)] | length' "$json")"
+          echo "comment=${comment}"
+          echo "json=${json}"
+        } >> "$GITHUB_OUTPUT"
+        { echo; cat "$report"; } >> "$GITHUB_STEP_SUMMARY"
+
     - name: Comment on the pull request
       if: inputs.comment == 'true' && github.event_name == 'pull_request'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
-        REPORT: ${{ steps.diff.outputs.report }}
+        COMMENT: ${{ steps.review.outputs.comment }}
+        REVIEW: ${{ steps.review.outputs.json }}
+        GATE: ${{ steps.gate.outputs.gate }}
         PR: ${{ github.event.pull_request.number }}
         REPO: ${{ github.repository }}
       run: |
+        # One comment per pull request, found by its marker and updated in place on each push.
         marker="<!-- konstruct-lineage-review -->"
-        body="$(printf '%s\n\n%s\n' "$marker" "$(cat "$REPORT")")"
+        quiet="$(jq -r '.quiet' "$REVIEW")"
+        # The review step wrote the comment, within 10,000 characters, with the gate's findings
+        # after the review when the gate failed or there is something to review.
+        if [ "$GATE" = "failed" ]; then
+          quiet=false
+        fi
+        text="$(cat "$COMMENT")"
+        # Only a comment this token wrote is ours: anyone can start a comment with the marker.
+        login="$(gh api user --jq .login 2>/dev/null || true)"
+        login="${login:-github-actions[bot]}"
         existing=$(gh api "repos/${REPO}/issues/${PR}/comments" --paginate \
-          --jq "[.[] | select(.body | startswith(\"${marker}\"))][0].id // empty")
+          --jq "[.[] | select(.user.login == \"${login}\" and (.body | startswith(\"${marker}\")))] | first | .id // empty" \
+          | head -n 1)
+        if [ "$quiet" = "true" ] && [ -z "$existing" ]; then
+          exit 0  # nothing changes meaning and nothing breaks: no comment
+        fi
+        body="$(printf '%s\n\n%s\n' "$marker" "$text")"
         if [ -n "$existing" ]; then
           gh api --method PATCH "repos/${REPO}/issues/comments/${existing}" -f body="$body" > /dev/null
         else
@@ -223,10 +417,16 @@ runs:
         exit 1
 
     - name: Fail on breaking changes
-      if: inputs.fail-on-breaking == 'true' && steps.diff.outputs.breaking != '0'
+      if: inputs.fail-on-breaking == 'true' && (steps.diff.outputs.breaking != '0' || steps.diff.outputs.unknown != '0')
       shell: bash
       env:
         BREAKING: ${{ steps.diff.outputs.breaking }}
+        UNKNOWN: ${{ steps.diff.outputs.unknown }}
       run: |
-        echo "::error::${BREAKING} breaking change(s); see the job summary or the pull request comment."
+        if [ "$BREAKING" != "0" ]; then
+          echo "::error::${BREAKING} breaking change(s); see the job summary or the pull request comment."
+        fi
+        if [ "$UNKNOWN" != "0" ]; then
+          echo "::error::${UNKNOWN} changed model(s) that something reads could not be read at the head, so whether they break it is not known."
+        fi
         exit 1

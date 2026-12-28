@@ -28,6 +28,7 @@ from konstruct.interfaces.layout import (
     pad,
     pairs,
     paragraph,
+    printable,
     section,
     sql,
     table,
@@ -37,19 +38,25 @@ from konstruct.interfaces.layout import (
 )
 
 if TYPE_CHECKING:
+    from konstruct.analysis.atlas import Benchmark, Matched
     from konstruct.analysis.checksql import HistoryCheck, SqlCheck
     from konstruct.analysis.compile import Compiled
+    from konstruct.analysis.conflict_data import ConflictsOnData
     from konstruct.analysis.conflicts import Conflicts
+    from konstruct.analysis.contract import ContractCheck
     from konstruct.analysis.diff import Diff
     from konstruct.analysis.english import English
     from konstruct.analysis.erasure import ErasureMap
     from konstruct.analysis.explain import Explanation
+    from konstruct.analysis.findings import TopFindings
     from konstruct.analysis.gate import Gate
+    from konstruct.analysis.heal import Heal
     from konstruct.analysis.history import History
     from konstruct.analysis.integrity import KeyCheck, LinkCheck
     from konstruct.analysis.laws import Laws
     from konstruct.analysis.lock import LockCheck, LockResult
     from konstruct.analysis.mutation import MutationTesting
+    from konstruct.analysis.proofs import Audited, Opened, Proved
     from konstruct.analysis.query import (
         Definitions,
         Description,
@@ -62,13 +69,17 @@ if TYPE_CHECKING:
         TermDefinition,
         Walk,
     )
+    from konstruct.analysis.question import Brief
     from konstruct.analysis.receipts import Receipt, ReceiptCheck
     from konstruct.analysis.release_notes import ReleaseNotes
     from konstruct.analysis.semantic import SimilarResult
     from konstruct.analysis.sensitivity import Sensitivity
+    from konstruct.analysis.simulate import Simulation
     from konstruct.analysis.timeline import Timeline
+    from konstruct.analysis.twin import Twin
     from konstruct.analysis.verify import Verification
     from konstruct.analysis.why import Why
+    from konstruct.analysis.whymoved import WhyMoved
     from konstruct.engine.trust import Trust
     from konstruct.interfaces.status import Status
     from konstruct.semantics.ontology import Ontology
@@ -176,16 +187,36 @@ def _type(entry: Item) -> Cell:
 
 
 def _conditions(style: Style, values: Sequence[str], *, indent: int = 2) -> Lines:
-    """Join, filter and grouping conditions, the clause aligned and the SQL highlighted."""
-    from konstruct.analysis.explain import split_condition
+    """Join, filter and grouping conditions, the clause in words and aligned, the SQL highlighted,
+    and the steps of the query it comes before after it."""
+    from konstruct.analysis.explain import clause_words, split_condition
 
-    split = [split_condition(v) for v in values]
-    width = max((len(p) for p, _ in split), default=0)
+    split = [
+        (clause_words(clause) if clause else ('', ''), rest) for clause, rest in map(split_condition, values)
+    ]
+    width = max((width_of(words) for (words, _), _ in split), default=0)
     lines: Lines = []
-    for clause, rest in split:
-        lead = Text(' ' * indent, (clause.ljust(width), 'keyword'), '  ' if clause else '')
-        lines += wrap(style, sql(rest), first=lead, hanging=indent + width + 2)
+    for (words, after), rest in split:
+        lead = Text(' ' * indent, (words.ljust(width), 'keyword'), '  ' if words else '')
+        body = sql(rest)
+        if after:
+            body.append('  ').append((f'({after})', 'dim'))
+        lines += wrap(style, body, first=lead, hanging=indent + width + 2)
     return lines
+
+
+def _condition(condition: str) -> Text:
+    """One recorded condition on a line: its clause in words, its SQL, and the steps of the query it
+    comes before (``grouped by orders.id  (before the window functions)``)."""
+    from konstruct.analysis.explain import clause_words, split_condition
+
+    clause, rest = split_condition(condition)
+    words, after = clause_words(clause) if clause else ('', '')
+    text = Text((words, 'keyword'), ' ') if words else Text()
+    text.append(sql(rest))
+    if after:
+        text.append('  ').append((f'({after})', 'dim'))
+    return text
 
 
 def _items(style: Style, entries: Sequence[Item], *, depth: bool = True) -> Lines:
@@ -227,14 +258,25 @@ def walk_lines(walk: Walk, style: Style) -> Lines:
     lines = [header(title, target.label, target.relation_kind or target.kind, target.data_type)]
     lines += _note(style, target.description)
     lines += _summary(style, walk.summary())
+    joining = len(walk.joins_and_filters)
+    if joining:
+        # Counted among the relations by the summary, which --json and the MCP tool give as it is;
+        # a relation that also derives a column from it is one of them.
+        verb = 'reads' if joining == 1 else 'read'
+        lines += _summary(style, f'{joining} of the relations {verb} the column in a join or filter.')
     lineage = _lineage(walk, style)
     if lineage:
         lines += [blank(), section('Lineage'), *lineage]
     column = target.kind == 'column'
-    implied = [r for r in walk.relations if r.depth is None]
-    if column and implied:
-        lines += [blank(), section('Relations', len(implied))]
-        lines += table(style, [[r.label, _kind(r), _place(r)] for r in implied], flex=2)
+    # Every relation the summary counts, those the tree shows too: its count is the summary's.
+    reached = walk.reached_relations
+    if column and reached:
+        joined = {r.id for r in walk.joins_and_filters}
+        rows: list[list[Cell]] = [[r.label, _kind(r), _place(r)] for r in reached]
+        if joined:
+            for row, relation in zip(rows, reached, strict=True):
+                row.insert(2, ('joins or filters' if relation.id in joined else '', 'dim'))
+        lines += [blank(), section('Relations', len(reached)), *table(style, rows, flex=len(rows[0]) - 1)]
     if not column and walk.columns:
         lines += [blank(), section('Columns', len(walk.columns))]
         rows = [[(str(c.depth), 'dim'), c.label, *_facts(c, style)] for c in walk.columns]
@@ -373,6 +415,8 @@ HIDDEN_ATTRS = frozenset(
         'nullable',
         'read_before',
         'star_reads',
+        'keyed_joins',
+        'makes_rows',
     }
 )
 
@@ -398,6 +442,9 @@ def description_lines(result: Description, style: Style) -> Lines:
         lines += [blank(), section('Columns', len(result.columns))]
         rows = [[c.name, _type(c), (' '.join((c.description or '').split()), 'dim')] for c in result.columns]
         lines += table(style, rows, flex=2)
+    if result.categories:
+        lines += [blank(), section('Values', len(result.categories['values']))]
+        lines += _values(style, result.categories)
     for key, heading in result.LISTS:
         values: list[str] = getattr(result, key)
         if not values:
@@ -412,6 +459,17 @@ def description_lines(result: Description, style: Style) -> Lines:
         else:
             lines += table(style, [[v] for v in values])
     return lines
+
+
+def _values(style: Style, categories: dict[str, Any]) -> Lines:
+    """The values of a category column and how often each occurs, with how many rows were read."""
+    rows: list[list[Cell]] = [[str(c['value']), (f'{c["count"]:,}', 'dim')] for c in categories['values']]
+    lines = table(style, rows, flex=1)
+    read = f'{categories["rows"]:,} rows read' + (
+        ', the first of the table' if categories.get('sampled') else ''
+    )
+    nulls = f', {categories["nulls"]:,} null' if categories.get('nulls') else ''
+    return [*lines, Text(('  ', ''), (read + nulls, 'dim'))]
 
 
 # Definitions
@@ -434,6 +492,15 @@ def term_lines(term: TermDefinition, style: Style, *, indent: int = 0) -> Lines:
         ),
         ('approved', term.approved),
         ('also called', ', '.join(term.synonyms)),
+        ('declared in', ' '.join(v for v in (term.source, term.metric_type) if v)),
+        (
+            'formula',
+            sql(term.formula)
+            if term.formula
+            else Text((f'none: it reads {", ".join(term.lacking)}, which its model does not have', 'warn'))
+            if term.lacking
+            else None,
+        ),
         ('grain', term.grain),
         ('unit', ' '.join(v for v in (term.unit, term.currency) if v)),
         ('required filters', sql('; '.join(term.filters)) if term.filters else None),
@@ -441,6 +508,8 @@ def term_lines(term: TermDefinition, style: Style, *, indent: int = 0) -> Lines:
         ('related', ', '.join(term.related)),
         ('a kind of', ', '.join(term.broader)),
         ('kinds', ', '.join(term.narrower)),
+        ('built from', ', '.join(term.uses)),
+        ('and so from', ', '.join(n for n in term.built_from if n not in term.uses)),
         ('defined in', _where(term.path, term.line, term.iri)),
     ]
     if term.columns:
@@ -514,17 +583,39 @@ def query_lines(result: QueryResult, style: Style) -> Lines:
 # Formulas
 
 
+def _no_expression(result: Explanation) -> str:
+    """Why ``result``'s column has no expression, as far as the graph says."""
+    from konstruct.analysis.findings import GAP_REASONS
+
+    if result.documented_only:
+        return (
+            "No expression recorded: this column is described in dbt's YAML, and the model does not build it."
+        )
+    if result.partial_lineage in GAP_REASONS:
+        return f'No expression recorded: the SQL that builds it {GAP_REASONS[result.partial_lineage]}.'
+    return (
+        'No expression recorded: this column is read from a source, or the SQL that builds it could not '
+        'be analysed.'
+    )
+
+
 def explanation_lines(result: Explanation, style: Style) -> Lines:
     lines = [header('Formula of', result.label, result.data_type)]
     lines += _note(style, result.description)
+    if result.terms:
+        lines += [blank(), section('Business terms', len(result.terms))]
+        lines += table(
+            style,
+            [
+                [t['name'], 'holds it' if t['role'] == 'holds' else 'reads it', t['source'], t['path']]
+                for t in result.terms
+            ],
+        )
     if result.expression is None:
         lines += [
             blank(),
-            *paragraph(
-                style,
-                'No expression recorded: this column is read from a source, or the SQL that builds it '
-                'could not be analysed.',
-            ),
+            *paragraph(style, _no_expression(result)),
+            *([blank(), *paragraph(style, result.lineage_warning)] if result.lineage_warning else []),
         ]
         return lines
     lines += [blank(), *formula(style, result.expression)]
@@ -604,7 +695,6 @@ _CHANGE_ROLES = {'added': 'ok', 'removed': 'error', 'changed': 'warn'}
 
 
 def diff_lines(result: Diff, style: Style) -> Lines:
-    from konstruct.analysis.explain import split_condition
 
     files = len(result.source_files)
     lines = [
@@ -645,11 +735,8 @@ def diff_lines(result: Diff, style: Style) -> Lines:
             lines += impact(change.impact)
         for sign, conditions in (('+', relation.conditions_added), ('-', relation.conditions_removed)):
             for condition in conditions:
-                clause, rest = split_condition(condition)
                 lead = Text(label('rows', 'accent'), (f'{sign} ', 'ok' if sign == '+' else 'error'))
-                if clause:
-                    lead.append((clause, 'keyword')).append(' ')
-                lines += wrap(style, sql(rest), first=lead, hanging=width + 4)
+                lines += wrap(style, _condition(condition), first=lead, hanging=width + 4)
         if relation.conditions_added or relation.conditions_removed:
             lines += impact(relation.rows_impact)
     for dag in result.dags:
@@ -692,6 +779,9 @@ def gate_lines(result: Gate, style: Style) -> Lines:
         ]
         facts: list[tuple[str, Cell]] = [('file', finding.path), ('fix', finding.fix)]
         lines += pairs(style, facts, width=4)
+    if result.base_unread:
+        said = f'Every conflicting definition is counted: {result.base_unread}.'
+        lines += [blank(), *paragraph(style, said, indent=0, role='dim')]
     if result.laws_from:
         lines += [blank(), *paragraph(style, f'Data laws: {result.laws_from}.', indent=0, role='dim')]
     return lines
@@ -860,6 +950,161 @@ def why_lines(result: Why, style: Style) -> Lines:
     return lines
 
 
+def _amount(value: float) -> str:
+    """A number as the waterfall shows it: grouped digits, two decimals unless a whole number."""
+    if value == int(value) and abs(value) < 1e15:
+        return f'{int(value):,}'
+    return f'{value:,.2f}'
+
+
+def _rate(value: float | None) -> str:
+    return '-' if value is None else _amount(round(value, 4))
+
+
+def _percent(value: float | None) -> str:
+    return '-' if value is None else f'{value * 100:.1f}%'
+
+
+def _signed(value: float) -> str:
+    return ('+' if value > 0 else '-' if value < 0 else ' ') + _amount(abs(value))
+
+
+def _waterfall(result: WhyMoved, width: int = 28) -> list[list[Cell]]:
+    """The rows of the waterfall from the first period to the second: each bar starts where the one
+    before ended, so the steps add up to the second period's bar."""
+    steps = [(c.label(), c.contribution) for c in result.contributors]
+    # What is left is shown as it moved: a residual that nets to little can be a rise and a fall.
+    if result.residual_up and result.residual_down:
+        steps += [('other segments up', result.residual_up), ('other segments down', result.residual_down)]
+    else:
+        steps.append(('other segments', result.residual))
+    running = result.value_a
+    stops = [0.0, result.value_a, result.value_b]
+    levels = []
+    for _, amount in steps:
+        levels.append((running, running + amount))
+        running += amount
+        stops.append(running)
+    low, high = min(stops), max(stops)
+    span = (high - low) or 1.0
+
+    def column(value: float) -> int:
+        return min(width, max(0, round((value - low) / span * width)))
+
+    def draw(start: float, end: float, mark: str) -> str:
+        a, b = sorted((column(start), column(end)))
+        b = max(b, a + 1) if start != end else b
+        return ' ' * a + mark * (b - a) + ' ' * (width - b)
+
+    rows: list[list[Cell]] = [[str(result.period_a), _amount(result.value_a), draw(0.0, result.value_a, '#')]]
+    for (label, amount), (start, end) in zip(steps, levels, strict=True):
+        if label.startswith('other segments') and abs(amount) < 1e-9 * max(1.0, abs(result.change)):
+            continue
+        rows.append([label, _signed(amount), draw(start, end, '+' if amount > 0 else '-')])
+    rows.append([str(result.period_b), _amount(result.value_b), draw(0.0, result.value_b, '#')])
+    return rows
+
+
+def whymoved_lines(result: WhyMoved, style: Style) -> Lines:
+    from konstruct.analysis.whymoved import CHANGED_READS
+
+    relative = result.relative
+    verb = 'rose' if result.change > 0 else 'fell' if result.change < 0 else 'did not move'
+    head = Text((result.label, 'subject'), ' ')
+    if result.change:
+        head.append((f'{verb} {abs(relative) * 100:.1f}%' if relative is not None else verb, 'accent'))
+        head.append(f' ({_amount(result.value_a)} to {_amount(result.value_b)}, {_signed(result.change)})')
+    else:
+        head.append((verb, 'accent'))
+    lines = [head]
+    if result.base:
+        lines.append(
+            Text((f'  the definition at {result.base} against the definition now, on the same data', 'dim'))
+        )
+    else:
+        lines.append(Text((f'  {result.period_a} to {result.period_b}, on {result.time}', 'dim')))
+    if result.expression:
+        lines += formula(style, result.expression)
+    if result.composed and result.composed != result.expression:
+        lines += formula(style, result.composed)
+        lines[-1].append(('  (in terms of sources)', 'dim'))
+    # What changed between two definitions is the cause, so it comes before the segments it splits.
+    changed = [n for n in result.notes if n.startswith(CHANGED_READS)]
+    for note in changed:
+        lines += [blank(), *_summary(style, Text((note, 'warn')))]
+    lines += [blank(), section('Waterfall')]
+    lines += table(style, _waterfall(result), right=[1], cap=None)
+    lines += [blank(), *_summary(style, f'Method: {result.method_text}.')]
+    if result.rate_effect is not None and result.mix_effect is not None:
+        lines += _summary(
+            style,
+            f'Within segments (rate) {_signed(result.rate_effect)}; between segments (mix) {_signed(result.mix_effect)}.',
+        )
+    if len(result.factors) > 1:
+        rows: list[list[Cell]] = [
+            [f.sql, _amount(f.value_a), _amount(f.value_b), _signed(f.effect)] for f in result.factors
+        ]
+        lines += [
+            blank(),
+            section('Factors'),
+            *table(style, rows, right=[1, 2, 3], headers=['sum', 'from', 'to', 'effect'], cap=None),
+        ]
+    share = result.explained_share
+    lines += [blank(), section('Top contributors', len(result.contributors))]
+    for number, contributor in enumerate(result.contributors, start=1):
+        percent = (
+            f', {contributor.percent:+.1f}% of the first value' if contributor.percent is not None else ''
+        )
+        title = Text(f'  {number}. ', (contributor.label(), 'strong'))
+        title.append((f'  {_signed(contributor.contribution)}{percent}', 'accent'))
+        lines.append(title)
+        rows_moved = f'{contributor.rows_a} to {contributor.rows_b} rows'
+        if contributor.rate_a is not None or contributor.weight_a is not None:
+            parts = []
+            if contributor.rate_a is not None or contributor.rate_b is not None:
+                parts.append(f'rate {_rate(contributor.rate_a)} to {_rate(contributor.rate_b)}')
+            parts.append(f'weight {_percent(contributor.weight_a)} to {_percent(contributor.weight_b)}')
+            change = '; '.join([*parts, rows_moved])
+        else:
+            change = f'{_amount(contributor.value_a)} to {_amount(contributor.value_b)}; {rows_moved}'
+        entries: list[tuple[str, Cell]] = [('moved', change)]
+        many = len(contributor.paths) > 1
+        for path, column in zip(contributor.paths, contributor.where, strict=False):
+            entries.append((f'path {column[0]}' if many else 'path', ' > '.join(path)))
+        entries += [
+            ('filters', '; '.join(contributor.filters)),
+            ('data', Text(('; '.join(contributor.facts), 'warn')) if contributor.facts else ''),
+        ]
+        lines += pairs(style, entries, indent=6, width=7)
+    if share is not None:
+        moved = abs(result.residual_up) + abs(result.residual_down)
+        if moved <= 1e-9 * max(1.0, result.gross):
+            left = 'nothing is left over'
+        elif result.residual_up and result.residual_down:
+            left = (
+                f'the rest moved {_signed(result.residual_up)} and {_signed(result.residual_down)} '
+                f'(net {_signed(result.residual)})'
+            )
+        else:
+            left = f'the rest is spread over the other segments ({_signed(result.residual)})'
+        lines += [
+            blank(),
+            *_summary(
+                style,
+                f'These carry {share * 100:.1f}% of the movement of the cells (their absolute changes '
+                f'added up, {_amount(result.gross)}); {left}. Searched '
+                f'{_plural(result.cells, "cell")} over {_plural(len(result.dimensions), "source column")}.',
+            ),
+        ]
+    for fact in result.facts:
+        lines += _note(style, fact)
+    for note in result.notes:
+        if note not in changed:
+            lines += _note(style, note)
+    lines += [blank(), Text((f'Run read-only against {result.warehouse} in {result.seconds:.2f}s.', 'dim'))]
+    return lines
+
+
 # Receipts
 
 _RECEIPT_ROLES = {
@@ -883,7 +1128,7 @@ def receipt_lines(result: Receipt, style: Style) -> Lines:
         lines += [blank(), Text((pin.column, 'strong'))]
         if pin.formula:
             lines += formula(style, pin.formula)
-        facts_: list[tuple[str, Cell]] = [('rows', c) for c in pin.conditions]
+        facts_: list[tuple[str, Cell]] = [('rows', _condition(c)) for c in pin.conditions]
         facts_ += [
             ('sources', ', '.join(pin.sources)),
             ('type', pin.type or ''),
@@ -936,8 +1181,8 @@ def receipt_check_lines(result: ReceiptCheck, style: Style) -> Lines:
             for word, value in (('was', change.formula_before), ('now', change.formula_after)):
                 if value and ('formula' in change.reasons or word == 'was'):
                     lines += formula(style, value, indent=6, lead=f'{word}  ')
-            facts: list[tuple[str, Cell]] = [('condition +', c) for c in change.conditions_added]
-            facts += [('condition -', c) for c in change.conditions_removed]
+            facts: list[tuple[str, Cell]] = [('condition +', _condition(c)) for c in change.conditions_added]
+            facts += [('condition -', _condition(c)) for c in change.conditions_removed]
             facts += [('source +', c) for c in change.sources_added]
             facts += [('source -', c) for c in change.sources_removed]
             facts += [
@@ -955,6 +1200,255 @@ def receipt_check_lines(result: ReceiptCheck, style: Style) -> Lines:
 
 
 _LAW_ROLES = {'holds': 'ok', 'broken': 'error', 'unchecked': 'warn', 'proposed': 'dim'}
+
+
+def _quantity(value: float | None) -> str:
+    if value is None:
+        return 'not measured'
+    return f'{value:,.0f}' if abs(value) >= 1000 or value == int(value) else f'{value:,.2f}'
+
+
+def _measured(value: float | None) -> str:
+    """A measured value of a simulation, where None is a metric that had no value (an average of no rows)."""
+    return 'no value' if value is None else _quantity(value)
+
+
+def twin_lines(result: Twin, style: Style) -> Lines:
+    """The twin: where it is, each target against what the project's own SQL made of it, the
+    checks, and what was built."""
+    lines = [header('Twin', result.path, result.format, f'seed {result.seed}')]
+    lines += _summary(
+        style,
+        f'{_plural(result.total_rows, "row")} in {_plural(len(result.rows), "table")}, '
+        + (
+            'shaped by aggregates of a warehouse, see Privacy.'
+            if result.privacy
+            else 'no row copied from any source.'
+        ),
+    )
+    if result.targets:
+        lines += [blank(), section('Targets', len(result.targets))]
+        rows: list[list[Cell]] = []
+        for item in result.targets:
+            error = item.error
+            shown = '' if error is None else f'{error:+.2%}'
+            rows.append(
+                [
+                    item.label,
+                    _quantity(item.requested),
+                    _quantity(item.achieved),
+                    shown,
+                    Text(('met', 'ok') if item.met else ('missed', 'error')),
+                ]
+            )
+        lines += table(style, rows, right=(1, 2, 3), headers=['target', 'requested', 'achieved', 'error', ''])
+    lines += [blank(), section('Tables', len(result.rows))]
+    lines += table(style, [[name, f'{count:,}'] for name, count in result.rows.items()], right=(1,))
+    held = sum(1 for c in result.checks if c.holds)
+    unchecked = len(result.unchecked)
+    origins = {o: sum(1 for c in result.checks if c.origin == o) for o in ('generator', 'test', 'law')}
+    lines += [blank(), section('Checks', len(result.checks))]
+    lines += _summary(
+        style,
+        Text(
+            (
+                f'{held} held, {len(result.failed)} broken, {unchecked} not checked',
+                'bad' if result.failed else 'good' if not unchecked else 'dim',
+            ),
+            (
+                f' ({origins["generator"]} on the drawn tables, {origins["test"]} dbt tests, '
+                f'{origins["law"]} data laws)',
+                'dim',
+            ),
+        ),
+    )
+    for broken in result.failed[:20]:
+        lines.append(
+            Text('  ', ('broken', 'error'), ' ', (broken.where, 'subject'), ' ', (broken.detail, 'dim'))
+        )
+    for noted in [c for c in result.checks if c.note][:10]:
+        lines.append(
+            Text('  ', ('note', 'dim'), ' ', (noted.where, 'subject'), ' ', (noted.note or '', 'dim'))
+        )
+    if result.models:
+        lines += [blank(), section('Models built over the twin', len(result.models))]
+        lines += table(
+            style, [[name, f'{count:,}'] for name, count in sorted(result.models.items())], right=(1,)
+        )
+        if result.built:
+            lines.append(Text(('  in ', 'dim'), (result.built, 'dim')))
+    cal = result.calibration
+    if cal:
+        lines += [blank(), section('Calibration')]
+        lines += pairs(
+            style,
+            [
+                ('solved', f'{cal["evaluations"]} measurements of the models, {cal["iterations"]} steps'),
+                ('moved', ', '.join(cal.get('parameters', [])[:6])),
+                ('converged', 'yes' if cal.get('converged') else 'no'),
+            ],
+        )
+    if result.privacy:
+        lines += [blank(), section('Privacy')]
+        lines += pairs(style, [(k, str(v)) for k, v in result.privacy.items() if v not in (None, '', [])])
+    for note in result.notes:
+        lines.append(Text(('note:', 'dim'), ' ', note))
+    taken = result.seconds.get('total')
+    if taken is not None:
+        lines.append(Text((f'{taken:.1f}s', 'dim')))
+    return lines
+
+
+def _relative(value: float | None) -> str:
+    return '' if value is None else f'{value:+.2%}'
+
+
+def _span(low: float | None, high: float | None, shown: Callable[[float], str]) -> str:
+    return '' if low is None or high is None else f'{shown(low)} to {shown(high)}'
+
+
+def simulate_lines(result: Simulation, style: Style) -> Lines:
+    """A simulation: what was changed, each metric that moved with the path the change took,
+    the effects that came through filters and rows, and what did not move and why."""
+    lines = [header('Simulation', result.intervention, f'{_plural(result.runs, "run")}')]
+    moved = result.moved
+    lines += _summary(
+        style,
+        f'{_plural(len(result.metrics), "metric")} measured on {_plural(result.runs, "independent twin")}: '
+        f'{len(moved)} moved, {len(result.unmoved)} did not'
+        + (f', {len(result.second_order)} of them through filters or rows.' if result.second_order else '.'),
+    )
+    lines += [blank(), section('Changes made', len(result.steps))]
+    for step in result.steps:
+        where = f'{step["table"]}.{step["column"]}' if step.get('column') else step['table']
+        if step.get('column'):
+            done = (
+                f'{step["matched"]:,} rows match, {step.get("selected", step["changed"]):,} chosen, '
+                f'{step["changed"]:,} changed'
+            )
+        else:
+            done = f'{step["changed"]:,} of {step["matched"]:,} rows matched'
+        lines.append(Text(('  ', ''), (step['statement'], 'subject')))
+        lines.append(Text(('    ', ''), (f'{where}: {done}', 'dim')))
+        for dropped in step.get('dropped', []):
+            lines.append(
+                Text(('    ', ''), (f'{dropped["table"]}: {dropped["rows"]:,} rows taken out', 'dim'))
+            )
+        if step.get('note'):
+            lines.append(Text(('    ', ''), (step['note'], 'dim')))
+    if moved:
+        lines += [blank(), section('Moved', len(moved))]
+        rows: list[list[Cell]] = []
+        for m in moved:
+            rows.append(
+                [
+                    m.label,
+                    _measured(m.baseline),
+                    _measured(m.simulated),
+                    _measured(m.change),
+                    _relative(m.relative),
+                    _span(m.relative_low, m.relative_high, lambda v: f'{v:+.2%}'),
+                    m.via,
+                ]
+            )
+        lines += table(
+            style,
+            rows,
+            right=(1, 2, 3, 4),
+            headers=['metric', 'baseline', 'simulated', 'change', '', '95% interval', 'through'],
+        )
+        for m in moved[:5]:
+            lines.append(Text((m.label, 'subject')))
+            for hop in m.path:
+                lines.append(Text(('  ', ''), (hop, 'dim')))
+    if result.second_order:
+        lines += [blank(), section('Second-order effects', len(result.second_order))]
+        lines += _note(
+            style,
+            'Metrics that moved because a filter, join or group reads the changed data, or because rows were taken out or added, ranked by size.',
+        )
+        lines += table(
+            style,
+            [
+                [
+                    m.label,
+                    _relative(m.relative) or _measured(m.change),
+                    m.via,
+                    m.path[-2] if len(m.path) > 1 else '',
+                ]
+                for m in result.second_order
+            ],
+            right=(1,),
+            headers=['metric', 'change', 'through', 'by'],
+        )
+    if result.unmoved:
+        lines += [blank(), section('Did not move', len(result.unmoved))]
+        shown = result.unmoved[:25]
+        lines += table(style, [[m.label, m.reason or ''] for m in shown], headers=['metric', 'why'])
+        if len(result.unmoved) > len(shown):
+            lines.append(Text((f'and {len(result.unmoved) - len(shown)} more', 'dim')))
+    if result.findings:
+        lines += [blank(), section('Lineage findings', len(result.findings))]
+        for finding in result.findings:
+            lines.append(Text(('  ', ''), (finding.label, 'subject'), ' ', (finding.message, 'dim')))
+    for note in result.notes:
+        lines.append(Text(('note:', 'dim'), ' ', note))
+    taken = result.seconds.get('total')
+    if taken is not None:
+        lines.append(Text((f'{taken:.1f}s', 'dim'), ('  written to ', 'dim'), (result.out, 'dim')))
+    return lines
+
+
+def heal_lines(result: Heal, style: Style) -> Lines:
+    """A heal: what was rewritten and proved, what could not be and why, and where the patch is."""
+    lines = [header('Heal', result.change, _plural(result.runs, 'twin'))]
+    healed, unhealed, refused = result.healed, result.unhealed, result.refused
+    lines += _summary(
+        style,
+        f'{_plural(len(healed), "relation")} rewritten and proved identical'
+        + (f', {len(unhealed)} not healed' if unhealed else '')
+        + (f', {_plural(len(refused), "statement")} refused' if refused else '')
+        + f'; {result.identical} of {_plural(result.checked, "relation")} compared came out the same on every twin.',
+    )
+    if refused:
+        lines += [blank(), section('Refused', len(refused))]
+        lines += table(
+            style,
+            [[str(s.get('subject', '')), str(s['refused'])] for s in refused],
+            headers=['statement', 'why not'],
+        )
+    if healed:
+        lines += [blank(), section('Healed', len(healed))]
+        lines += table(
+            style,
+            [[r.relation, r.path or '', str(r.edits)] for r in healed],
+            right=(2,),
+            headers=['relation', 'file', 'edits'],
+        )
+    if unhealed:
+        lines += [blank(), section('Not healed', len(unhealed))]
+        lines += table(
+            style,
+            [[r.relation, r.status, r.reason or ''] for r in unhealed],
+            headers=['relation', 'why not', 'detail'],
+        )
+        lines += _note(
+            style, 'Nothing is patched for these: a rewrite is written only when the proof clears it.'
+        )
+    if result.patch:
+        lines += [blank(), Text(('  patch  ', 'dim'), (f'{result.out}/{result.patch}', 'subject'))]
+    else:
+        lines += [blank(), Text(('  no patch: nothing was proved', 'dim'))]
+    if result.assumptions:
+        lines += [blank(), section('Proved under', len(result.assumptions))]
+        for assumption in result.assumptions[:10]:
+            lines.append(Text(('  ', 'dim'), str(assumption['text'])))
+    for note in result.notes[:10]:
+        lines.append(Text(('note:', 'dim'), ' ', note))
+    taken = result.seconds.get('total')
+    if taken is not None:
+        lines.append(Text((f'{taken:.1f}s', 'dim'), ('  written to ', 'dim'), (result.out, 'dim')))
+    return lines
 
 
 def laws_lines(result: Laws, style: Style) -> Lines:
@@ -983,6 +1477,37 @@ def laws_lines(result: Laws, style: Style) -> Lines:
         lines += table(style, rows)
         if len(blocked) > 20:
             lines.append(Text((f'  and {len(blocked) - 20} more; the JSON lists them all', 'dim')))
+    return lines
+
+
+def contract_check_lines(result: ContractCheck, style: Style) -> Lines:
+    counts = f'{_plural(result.claims, "claim")} in {_plural(result.contracts, "contract")}'
+    if not result.findings:
+        lines = _summary(style, Text((f'No findings: {counts} tested against the graph.', 'good')))
+    else:
+        found = _plural(len(result.findings), 'finding')
+        lines = _summary(style, Text((f'{found} in {counts}.', 'bad' if result.contradicted else 'warn')))
+    for finding in result.findings:
+        role = 'error' if finding.severity == 'contradicted' else 'warn'
+        lines.append(
+            Text(
+                '  ',
+                (finding.kind, role),
+                ' ',
+                (finding.where, 'subject'),
+                ' ',
+                (f'({finding.severity})', 'dim'),
+            )
+        )
+        lines += paragraph(style, Text(finding.message), indent=4)
+    if result.not_run:
+        lines += [blank(), section('Quality rules, not run', len(result.not_run))]
+        lines += [Text('  ', item) for item in result.not_run]
+        lines += _summary(
+            style, Text(('Konstruct runs no quality rule: they are text for the tools that do.', 'dim'))
+        )
+    for note in result.notes:
+        lines.append(Text(('note:', 'dim'), ' ', note))
     return lines
 
 
@@ -1243,18 +1768,18 @@ def conflicts_lines(result: Conflicts, style: Style) -> Lines:
     from konstruct.analysis.conflicts import _reach_text
     from konstruct.analysis.explain import split_condition
 
-    lines = _summary(style, Text((result.summary(), 'ok' if not result.conflicts else '')))
-    current = None
-    for conflict in result.conflicts:
-        if conflict.idea != current:
-            current = conflict.idea
-            lines += [blank(), section(conflict.idea)]
-        else:
-            lines.append(blank())
+    lines = _summary(style, Text((result.overview(), 'ok' if not result.confident else '')))
+    for conflict in result.shown():
+        # Pairs come most likely first, so the ideas interleave: each pair is headed by its own.
+        lines += [blank(), section(printable(conflict.title or conflict.idea))]
         pair = Text('  ', (conflict.a.label, 'strong'), ('  vs  ', 'dim'), (conflict.b.label, 'strong'))
         lines += wrap(style, pair, hanging=4)
         why = f'Compared because they {conflict.reason}; downstream weight {conflict.score}.'
         lines += paragraph(style, Text((why, 'dim')), indent=4)
+        if conflict.kind == 'name':
+            lines += paragraph(style, Text(('They read no source column in common.', 'warn')), indent=4)
+        else:
+            lines += paragraph(style, Text(f'{conflict.explanation()}.'), indent=4)
         for side, name in ((conflict.a, 'a'), (conflict.b, 'b')):
             formula_text = side.composed or side.expression
             lead = Text('    ', (name, 'accent'), '  ', side.label, (' = ', 'dim'))
@@ -1268,8 +1793,9 @@ def conflicts_lines(result: Conflicts, style: Style) -> Lines:
             if difference.side:
                 who = f' only in {conflict.a.label if difference.side == "a" else conflict.b.label}'
             lead = Text('    ', ('- ', 'dim'), (difference.kind, 'warn'), f'{who}: ')
-            clause, rest = split_condition(difference.detail)
-            body = Text((clause, 'keyword'), ' ', sql(rest)) if clause else Text(difference.detail)
+            clause, _ = split_condition(difference.detail)
+            # A clause of the SQL (``WHERE``) is worded as conditions are; other details are prose.
+            body = _condition(difference.detail) if clause and clause.isupper() else Text(difference.detail)
             if difference.path:
                 body.append((f'  ({difference.path})', 'dim'))
             lines += wrap(style, body, first=lead, hanging=6)
@@ -1277,6 +1803,51 @@ def conflicts_lines(result: Conflicts, style: Style) -> Lines:
                 # Values at which the two give different results, or the function they apply
                 # differently.
                 lines += paragraph(style, Text((str(difference.witness), 'dim')), indent=8)
+    return lines
+
+
+def conflict_data_lines(result: ConflictsOnData, style: Style) -> Lines:
+    from konstruct.analysis.why import show_value
+
+    lines = [Text(('Conflicting definitions on the data', 'title')), blank()]
+    counts = result.counts()
+    lines += _summary(style, Text((result.summary(), 'warn' if counts['disagree'] else 'ok')))
+    current = None
+    for pair in result.pairs:
+        if pair.idea != current:
+            current = pair.idea
+            lines += [blank(), section(printable(pair.idea))]
+        else:
+            lines.append(blank())
+        lines += wrap(style, Text('  ', (pair.a, 'strong'), ('  vs  ', 'dim'), (pair.b, 'strong')), hanging=4)
+        role = 'dim' if pair.skipped else 'ok' if pair.agrees else 'warn'
+        lines += paragraph(style, Text((printable(pair.summary()), role)), indent=4)
+        for difference in pair.differences:
+            lines += wrap(style, Text(('- ' + printable(difference), 'dim')), indent=4, hanging=6)
+        if pair.examples and pair.key is not None:
+            rows: list[list[Cell]] = [
+                [
+                    printable(show_value(e.key)),
+                    printable(show_value(e.a)) if e.in_a else Text(('no row', 'dim')),
+                    printable(show_value(e.b)) if e.in_b else Text(('no row', 'dim')),
+                ]
+                for e in pair.examples
+            ]
+            headers = [printable(pair.key), pair.a, pair.b]
+            lines += table(style, rows, indent=4, right=[1, 2], headers=headers, cap=None)
+        command_text = pair.next_command()
+        if command_text:
+            lines.append(Text('    ', ('next  ', 'dim'), (printable(command_text), 'accent')))
+    if result.pairs:
+        lines.append(blank())
+        if result.sampled:
+            lines += _note(
+                style,
+                f'A source has more than {result.max_rows} rows and only the first {result.max_rows} were '
+                'read, so the results are for a sample; raise --rows to read more.',
+                indent=0,
+            )
+        lines.append(Text((f'Run read-only against {result.warehouse} in {result.seconds:.2f}s.', 'dim')))
     return lines
 
 
@@ -1495,6 +2066,127 @@ def metrics_lines(result: Metrics, style: Style) -> Lines:
     return lines
 
 
+def _share(share: float) -> str:
+    return f'{share * 100:.0f}%'
+
+
+def _matched_lines(found: Matched, style: Style) -> Lines:
+    yours = found.yours
+    named = '' if found.name.lower() == found.concept else f'as the concept {found.concept}, '
+    lines = [
+        Text(
+            (found.name, 'subject'),
+            '  ',
+            (
+                f'{named}defined by {_plural(found.projects, "public project")} in '
+                f'{_plural(found.variant_count, "variant")}'
+                + (f' (column {found.column})' if found.column else ''),
+                'dim',
+            ),
+        )
+    ]
+    where = (
+        f'variant {yours.variant}, which {_plural(yours.projects, "project")} '
+        f'({_share(yours.share)}) {"defines" if yours.projects == 1 else "define"} so'
+        if yours.variant
+        else 'unlike any variant (0%)'
+    )
+    facts: list[tuple[str, Cell]] = [
+        ('yours', yours.summary),
+        (
+            'where',
+            where
+            + (', and its formula is the same under the identity test' if yours.identical_formula else ''),
+        ),
+    ]
+    for condition in yours.unique_filters:
+        facts.append(('only yours', f'keeps rows only where {condition}; no public project does'))
+    for variant in found.variants[:3]:
+        facts.append(
+            (
+                'most common' if variant.id == 1 and not found.no_common else f'variant {variant.id}',
+                f'{variant.summary} ({_share(variant.share)} of projects)',
+            )
+        )
+    lines += pairs(style, facts, width=11)
+    if found.no_common:
+        lines += _note(
+            style,
+            'No variant is the definition of 40% of the projects: there is no common definition to '
+            'compare yours with.',
+        )
+    if found.differences:
+        rows: list[list[Cell]] = []
+        for d in found.differences:
+            counted = (
+                Text(
+                    (
+                        f'{d.projects_with} of {d.projects_of} projects ({_share(d.projects_with / d.projects_of)}) have it',
+                        'dim',
+                    )
+                )
+                if d.projects_with is not None and d.projects_of
+                else None
+            )
+            rows.append([Text((d.kind + (f' ({d.facet})' if d.facet else ''), 'strong')), d.detail, counted])
+        lines += [
+            blank(),
+            section('Differs from the most common definition', len(rows)),
+            *table(style, rows, flex=1),
+        ]
+    if found.nearest:
+        rows = [
+            [
+                Text((n.link, 'accent')),
+                Text((n.licence, 'dim')),
+                Text((f'{n.similarity:.2f}' + (' same formula' if n.same_formula else ''), 'dim')),
+                n.summary,
+            ]
+            for n in found.nearest
+        ]
+        lines += [blank(), section('Nearest public projects', len(rows)), *table(style, rows, flex=3)]
+    return lines
+
+
+def benchmark_lines(result: Benchmark, style: Style) -> Lines:
+    atlas = result.atlas
+    summary = (
+        f'{_plural(len(result.metrics), "metric")} matched against the atlas of '
+        f'{_plural(atlas["projects"], "public project")} and {_plural(atlas["definitions"], "definition")}'
+    )
+    if result.unmatched:
+        summary += f'; {_plural(len(result.unmatched), "metric")} it has no concept for'
+    lines = _summary(style, Text(('Benchmark:', 'title'), ' ', f'{summary}.'))
+    if not result.metrics:
+        lines += _note(
+            style,
+            'No metric of this project is one the atlas holds a concept for: it lists metrics at least '
+            f'{atlas["min_projects"]} public projects define.',
+        )
+        return lines
+    if result.query is None:
+        rows: list[list[Cell]] = []
+        for found in result.metrics:
+            where = f'variant {found.yours.variant}' if found.yours.variant else 'unlike any variant (0%)'
+            rows.append(
+                [
+                    Text((found.name + (f' ({found.column})' if found.column else ''), 'strong')),
+                    Text((found.concept, 'dim')),
+                    _plural(found.projects, 'project'),
+                    f'{where} ({_share(found.yours.share)})' if found.yours.variant else where,
+                    'no common definition'
+                    if found.no_common
+                    else _plural(len(found.differences), 'difference'),
+                ]
+            )
+        lines += [blank(), *table(style, rows, flex=1)]
+        lines += _note(style, 'See one metric in full with `konstruct benchmark NAME`.')
+        return lines
+    for found in result.metrics:
+        lines += [blank(), *_matched_lines(found, style)]
+    return lines
+
+
 def entity_lines(result: EntityDetail, style: Style) -> Lines:
     found = result.entity
     lines = [header('Entity', found.name, f'term {found.term!r}' if found.term else None)]
@@ -1587,6 +2279,75 @@ def connection_lines(result: Connection, style: Style) -> Lines:
     return lines
 
 
+def brief_lines(result: Brief, style: Style) -> Lines:
+    lines = [header('Brief for', Text((result.question, 'subject')))]
+    if result.hidden:
+        lines += _note(style, f'Hidden: {", ".join(result.hidden)}')
+    if not result.terms:
+        lines += _note(style, 'No business term matches the question.')
+    for term in result.terms:
+        lines += [
+            blank(),
+            Text((term.name, 'subject'), '  ', _status(term.status), '  ', (term.matched, 'dim')),
+        ]
+        lines += _note(style, term.definition, indent=4)
+        facts: list[tuple[str, Cell]] = [
+            ('also called', ', '.join(term.synonyms)),
+            (
+                'formula',
+                sql(term.formula)
+                if term.formula
+                else Text(('kept back: built from a hidden term', 'warn'))
+                if term.formula_hidden
+                else None,
+            ),
+            ('built from', ', '.join(term.built_from)),
+            ('held in', ', '.join(term.columns)),
+            ('filters', sql('; '.join(term.filters)) if term.filters else None),
+            ('grain', term.grain),
+            ('unit', term.unit),
+        ]
+        lines += pairs(style, facts, indent=4, width=11)
+    for found in result.tables:
+        keyed = f'primary key {", ".join(found.primary_key)}' if found.primary_key else None
+        lines += [
+            blank(),
+            section('Table', None),
+            Text('  ', (found.name, 'subject'), '  ', (keyed or '', 'dim')),
+        ]
+        lines += _note(style, found.description, indent=4)
+        rows: list[list[Cell]] = []
+        for column in found.columns:
+            meaning = ' '.join(
+                part
+                for part in (
+                    column.meaning,
+                    '(' + ', '.join(f'{v["value"]} {v["count"]:,}' for v in column.values) + ')'
+                    if column.values
+                    else None,
+                    'refers to ' + ', '.join(column.refers_to) if column.refers_to else None,
+                )
+                if part
+            )
+            rows.append([column.name, (column.type or '', 'dim'), (meaning, 'dim')])
+        lines += table(style, rows, flex=2)
+        if found.omitted:
+            lines += _note(style, f'{found.omitted} more columns, left out', indent=4)
+    if result.joins:
+        lines += [blank(), section('Joins', len(result.joins))]
+        for joined in result.joins:
+            lines += [
+                Text(
+                    '  ',
+                    (joined.start, 'strong'),
+                    (f' {style.glyph("arrow")} ', 'dim'),
+                    (joined.end, 'strong'),
+                )
+            ]
+            lines += [Text('    ', sql(line)) for line in (joined.join or '').splitlines()]
+    return lines
+
+
 def compiled_lines(result: Compiled, style: Style) -> Lines:
     arrow = style.glyph('arrow')
     asked = result.query
@@ -1675,9 +2436,11 @@ def trust_lines(result: Trust, style: Style) -> Lines:
         summary = 'Not trusted: there was no record to remove'
     covers = ', '.join(result.files) if result.files else 'nothing (no connections or paths)'
     projects = ', '.join(result.dbt_projects)
+    macros = ', '.join(f'{m["project"]}: {m["path"]} ({m["leads"]})' for m in result.macro_paths)
     rows: list[tuple[str, Cell]] = [
         ('covers', covers),
         ('reads', f'{", ".join(result.variables)} from the environment' if result.variables else ''),
+        ('reads macros', (macros if result.trusted else f'{macros}, once trusted') if macros else ''),
         (
             'runs dbt',
             (f'in {projects}' if result.trusted else f'in {projects}, once trusted') if projects else '',
@@ -1704,8 +2467,12 @@ def build_lines(
     warnings: list[str],
     wrote: str,
     report: str,
+    findings: TopFindings | None = None,
+    dialect: str | None = None,
 ) -> Lines:
-    """The summary `konstruct build` prints: what it read, what the graph holds, what it wrote."""
+    """The summary `konstruct build` prints: what it read, what the graph holds, the SQL
+    dialect it read the SQL in and why (``dialect``), what it wrote, and with ``findings``, what in
+    it is most worth acting on."""
     keys = [s.get('input', '') for s in sources] + ['warnings']
     width = max(width_of(k) for k in keys)
     lines = [header('Built', root), blank()]
@@ -1748,6 +2515,8 @@ def build_lines(
         if drawn:
             coverage = Text(drawn, '  ', coverage)
         facts.append(('lineage', coverage))
+    if dialect is not None:
+        facts.append(('dialect', dialect))
     if reused is not None:
         facts.append(('reused', f'{reused[0]} of {reused[1]} cached analyses'))
     facts.append(('warnings', Text((str(len(warnings)), 'warn')) if warnings else Text(('none', 'ok'))))
@@ -1761,6 +2530,240 @@ def build_lines(
             hanging=width + 6,
         )
     if len(warnings) > 5:
-        lines.append(Text(' ' * (width + 4), (f'and {len(warnings) - 5} more in {report}', 'dim')))
+        from konstruct.outputs.report import LISTED_WARNINGS
+
+        where = (
+            f' in {report}'
+            if len(warnings) <= LISTED_WARNINGS
+            else f', counted by kind in {report} and listed in graph.json'
+        )
+        lines.append(Text(' ' * (width + 4), (f'and {len(warnings) - 5} more{where}', 'dim')))
     lines += pairs(style, [('wrote', wrote)], width=width)
+    if findings is not None and (findings.findings or findings.notes or findings.next):
+        lines += [blank(), *findings_lines(findings, style)]
+    return lines
+
+
+def findings_lines(result: TopFindings, style: Style) -> Lines:
+    """The findings a build ends with, each one line with the command that shows more, and then
+    the one command to run next."""
+    if not result.findings and not result.notes and result.next is None:
+        return []
+    lines = [section('Findings')]
+    shown = [*result.findings, *([result.next] if result.next is not None else [])]
+    lines += pairs(style, [(f.kind, _commands(printable(f.line()))) for f in shown])
+    for note in result.notes:
+        lines += paragraph(style, Text((printable(note), 'dim')), indent=2)
+    return lines
+
+
+# Proofs
+
+_CHECK_ROLES = {'pass': 'good', 'fail': 'bad', 'skip': 'warn'}
+
+
+def _probability(probability: float) -> str:
+    shown = probability * 100
+    return f'{shown:.2g}%' if shown < 1 else f'{shown:.1f}%'
+
+
+def proved_lines(result: Proved, style: Style) -> Lines:
+    where = ', '.join(f'{k}={v}' for k, v in result.where.items())
+    lines = [header('Proof', result.metric, where or None, f'{result.leaves:,} rows')]
+    lines += _summary(
+        style,
+        Text(
+            (f'{result.metric} = {result.result}', 'strong'),
+            (
+                f', committed to {_plural(result.leaves, "source row")} by a Merkle sum tree'
+                + (', and signed.' if result.signed else '; not signed.'),
+                '',
+            ),
+        ),
+    )
+    rows: list[tuple[str, Cell]] = [
+        ('formula', result.formula),
+        ('digest', result.digest),
+        ('aggregates', ', '.join(result.aggregates)),
+        ('root', result.root),
+        ('id', result.id),
+        ('signed by', result.public_key or ''),
+        ('proof', result.path or ''),
+        ('data', f'{result.data_path} (keep it: it holds the rows)' if result.data_path else ''),
+    ]
+    lines += [blank(), *pairs(style, rows, width=10)]
+    if not result.recomputable:
+        lines += [
+            blank(),
+            *_summary(
+                style,
+                Text(
+                    (
+                        'An opened row cannot be recomputed from this proof: its shares are those of a step '
+                        'above the source rows. Opened rows are checked against the commitment only.',
+                        'warn',
+                    )
+                ),
+            ),
+        ]
+    for note in result.notes:
+        lines += paragraph(style, Text((note, 'dim')), indent=2)
+    lines += [
+        blank(),
+        *_summary(
+            style,
+            Text(
+                ('Give the auditor the .kproof file. Keep the .kdata file: ', 'dim'),
+                ('`konstruct prove --open REQUEST`', 'accent'),
+                (' answers a sample request from it.', 'dim'),
+            ),
+        ),
+    ]
+    return lines
+
+
+def audited_lines(result: Audited, style: Style) -> Lines:
+    lines = [
+        header('Audit', result.proof, result.metric, f'{result.leaves:,} rows' if result.leaves else None)
+    ]
+    verdict = 'The proof holds.' if result.passed else 'The proof does not hold.'
+    lines += _summary(style, Text((verdict, 'good' if result.passed else 'bad')))
+    if result.passed and not result.code_compared:
+        lines += _summary(
+            style, Text(('Its formula was not compared with the code: run with --code to do so.', 'dim'))
+        )
+    lines.append(blank())
+    width = max([10, *(len(check['name']) for check in result.checks)])
+    for check in result.checks:
+        lead = Text(
+            '  ',
+            (f'{check["status"]:<5}', _CHECK_ROLES[check['status']]),
+            ' ',
+            (f'{check["name"]:<{width}}', 'strong'),
+        )
+        lines += wrap(style, Text((check['message'], '')), first=lead + ' ', hanging=width + 10)
+    if result.accepted_unchecked:
+        lines += [blank(), Text('  ', ('Accepted without checking, as the auditor asked:', 'bad'))]
+        for item in result.accepted_unchecked:
+            lines += wrap(style, Text((item, '')), first=Text('    - '), hanging=6)
+    if result.notes:
+        lines += [blank(), Text('  ', ('What the holder says about the proof:', 'strong'))]
+        for note in result.notes:
+            lines += wrap(style, Text((note, 'dim')), first=Text('    - '), hanging=6)
+    if result.request:
+        lines += [
+            blank(),
+            *_summary(
+                style,
+                Text(
+                    ('Asked for a sample: ', 'strong'),
+                    (f'{result.request}', 'accent'),
+                    (' holds the leaves and the seed. Send it to the holder, who answers with ', ''),
+                    ('`konstruct prove --open`', 'accent'),
+                    ('; then check the answer with ', ''),
+                    ('`konstruct audit --data DIR`', 'accent'),
+                    ('.', ''),
+                ),
+            ),
+        ]
+    if result.openings is not None:
+        opened = result.openings
+        lines += [blank(), section('Opened rows', opened.get('sample')), blank()]
+        for check in opened['checks']:
+            lead = Text('  ', (f'{check["status"]:<5}', _CHECK_ROLES[check['status']]), ' ')
+            lines += wrap(style, Text((check['message'], '')), first=lead, hanging=8)
+        if opened.get('soundness'):
+            sound = opened['soundness']
+            lines += [blank(), Text(('What this sample is worth', 'strong'))]
+            if sound['sample']:
+                lines += paragraph(
+                    style,
+                    Text(
+                        (
+                            f'{sound["sample"]:,} of {sound["leaves"]:,} leaves, drawn uniformly from a seed '
+                            'chosen after the commitment, find a bad leaf unless they miss all of them. '
+                            'If k leaves are bad, they are all missed with probability:',
+                            'dim',
+                        )
+                    ),
+                    indent=2,
+                )
+                rows = [
+                    (
+                        f'k = {row["bad"]:,}',
+                        f'{_probability(row["miss"])} (at most {_probability(row["bound"])})',
+                    )
+                    for row in sound['rows']
+                ]
+                lines += pairs(style, rows, indent=4)
+            if sound['points']:
+                lines += paragraph(
+                    style,
+                    Text(
+                        (
+                            f'{sound["points"]:,} points drawn uniformly from the total amount find a node that '
+                            'states a sum unless they all miss it. If a node states a sum of a fraction f of '
+                            'the total mass, they all miss it with probability at most (1 - f)^points. This '
+                            'covers a node that states more than is beneath it, not one that states less (a '
+                            'refund stated as 0), which only the draw of leaves finds:',
+                            'dim',
+                        )
+                    ),
+                    indent=2,
+                )
+                rows = [
+                    (f'f = {_probability(row["fraction"])}', _probability(row['bound']))
+                    for row in sound['units']
+                ]
+                lines += pairs(style, rows, indent=4)
+                ratio = sound.get('mass_ratio')
+                if ratio is None:
+                    shown = 'The result is zero or not a number, so the total mass says nothing about it.'
+                else:
+                    shown = f'The total mass is {ratio:,.1f} times the result.'
+                if sound.get('mass_is_large'):
+                    shown += (
+                        ' That is large: rows that cancel, or large rows beside a small result, make a '
+                        'node that overstates the result state a small fraction of the mass, which the '
+                        'points rarely reach. Rely on the draw of leaves and open more of them.'
+                    )
+                lines += paragraph(
+                    style, Text((shown, 'bad' if sound.get('mass_is_large') else 'dim')), indent=2
+                )
+    if result.code is not None:
+        code = result.code
+        lines += [blank(), section('The code')]
+        if code.holds:
+            lines += paragraph(
+                style,
+                Text(('The formula, its conditions and its sources are what the code says now.', 'good')),
+                indent=2,
+            )
+        else:
+            lines += [Text('  ', ('The code no longer says what the proof states:', 'bad'))]
+            lines += [Text('    ', (line, '')) for line in code.lines]
+            for change in code.changes:
+                for attribution in change.get('changed_by', []):
+                    sha = attribution.get('sha', '')[:7] or 'working tree'
+                    lines.append(Text('    ', (f'changed in {sha}: {attribution.get("subject", "")}', 'dim')))
+        for note in code.notes:
+            lines += paragraph(style, Text((note, 'dim')), indent=2)
+    return lines
+
+
+def opened_lines(result: Opened, style: Style) -> Lines:
+    lines = [header('Openings', result.openings, _plural(len(result.leaves), 'leaf', 'leaves'))]
+    lines += _summary(
+        style,
+        Text(
+            (
+                f'Opened leaves {", ".join(str(i) for i in result.leaves[:12])}'
+                + (' and more' if len(result.leaves) > 12 else '')
+                + ', each with its Merkle path. Send ',
+                '',
+            ),
+            (result.openings, 'accent'),
+            (' to the auditor.', ''),
+        ),
+    )
     return lines

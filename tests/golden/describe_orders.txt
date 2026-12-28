@@ -7,6 +7,7 @@ orders (model)
   from          dbt, duckdb
   package       jaffle_shop
   materialized  table
+  listing       order_id, customer_id, order_date, status, credit_card_amount, coupon_amount, bank_transfer_amount, gift_card_amount, amount
   table type    table
   in warehouse  True
   entities      order
@@ -23,8 +24,8 @@ Columns (9)
   amount                DOUBLE   Total amount (AUD) of the order
 
 Joins, filters and grouping (2)
-  GROUP BY      stg_payments.order_id
-  LEFT JOIN ON  stg_orders.order_id = stg_payments.order_id
+  grouped by      stg_payments.order_id
+  left joined on  stg_orders.order_id = stg_payments.order_id
 
 Tests (10)
   accepted_values_orders_status__placed__shipped__completed__return_pending__returned

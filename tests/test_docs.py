@@ -24,7 +24,10 @@ def test_the_mcp_reference_lists_every_tool() -> None:
         for node in build.body
         if isinstance(node, ast.FunctionDef)
         and any(
-            isinstance(d, ast.Call) and getattr(d.func, 'attr', '') == 'tool' for d in node.decorator_list
+            # A tool is served with @server.tool, or with @view when a host can draw it.
+            isinstance(d, ast.Call)
+            and (getattr(d.func, 'attr', '') == 'tool' or getattr(d.func, 'id', '') == 'view')
+            for d in node.decorator_list
         )
     }
     page = (ROOT / 'docs' / 'reference' / 'mcp.md').read_text()
@@ -89,6 +92,7 @@ PUBLIC_RESULTS = {
         'EdgeItem',
         'QueryResult',
     ],
+    'analysis/question.py': ['Brief', 'BriefTerm', 'BriefTable', 'BriefColumn', 'BriefJoin'],
     'analysis/diff.py': [
         'ColumnChange',
         'RelationChange',
@@ -112,6 +116,7 @@ PUBLIC_RESULTS = {
     'analysis/why.py': ['SourceRow', 'Contribution', 'Exclusion', 'Aggregate', 'Why'],
     'analysis/receipts.py': ['Build', 'Receipt', 'CheckedReceipt', 'ReceiptCheck'],
     'analysis/laws.py': ['Step', 'Failure', 'Term', 'Law', 'Blocked', 'Laws', 'Violation'],
+    'analysis/proofs.py': ['Proved', 'CodeCheck', 'Audited', 'Opened'],
     'analysis/lock.py': [
         'PinnedTerm',
         'Rows',
@@ -130,6 +135,7 @@ PUBLIC_RESULTS = {
     'analysis/release_notes.py': ['Approval', 'Affected', 'Change', 'ReleaseNotes'],
     'analysis/effect.py': ['ColumnEffect', 'Effect'],
     'analysis/conflicts.py': ['Difference', 'Side', 'Conflict', 'Conflicts'],
+    'interfaces/project.py': ['Conformance'],
     'analysis/checksql.py': ['Finding', 'SqlCheck', 'ShadowMetric', 'Adoption', 'HistoryCheck'],
     'semantics/ontology.py': ['Entity', 'MeasureColumn', 'Measure', 'Relationship', 'Rule', 'Ontology'],
     'semantics/world.py': ['Property', 'Metric', 'Metrics', 'EntityDetail', 'Hop', 'Connection'],
@@ -189,6 +195,7 @@ def test_the_readme_lists_every_command_and_format() -> None:
         'owl': 'OWL',
         'semantic-view': 'Snowflake semantic view',
         'metric-view': 'Databricks metric views',
+        'odcs': 'ODCS',
     }
     exports = _bullet(features, 'Other tools')
     missing += [f'export {f}' for f in FORMATS if f not in names or names[f] not in exports]
@@ -248,9 +255,14 @@ def test_the_licence_texts_are_named_for_what_they_cover() -> None:
     assert (licences / 'konstruct.txt').is_symlink()
     assert (licences / 'konstruct.txt').readlink() == Path('..') / 'LICENSE'
     assert sorted(p.name for p in licences.iterdir()) == [
+        'atlas-sources-apache-2.0.txt',
+        'atlas-sources-licences.txt',
+        'atlas-sources-notices.txt',
+        'atlas-sources.txt',
         'jetbrains-mono.txt',
         'konstruct.txt',
         'manrope.txt',
+        'odcs-schema-apache-2.0.txt',
         'ontology-packs-apache-2.0.txt',
         'ontology-packs.txt',
     ]
@@ -299,10 +311,18 @@ def test_every_documented_setting_is_one_konstruct_reads() -> None:
     def keys(table: dict[str, Any], prefix: str = '') -> Iterator[str]:
         for key, value in table.items():
             yield f'{prefix}{key}'
-            if isinstance(value, dict):
+            # [dbt] vars names the project's own vars, which are not Konstruct's settings.
+            if isinstance(value, dict) and f'{prefix}{key}' != 'dbt.vars':
                 yield from keys(value, f'{prefix}{key}.')
 
     documented = {
         k for block in re.findall(r'```toml\n(.*?)```', page, re.DOTALL) for k in keys(tomllib.loads(block))
     }
     assert documented and sorted(documented - read) == []
+
+
+def test_the_graph_meta_later_commands_read_back_is_documented() -> None:
+    """graph.json's ``meta`` records what a build was given that later commands read back: the
+    repository built from GitHub, and the dbt vars each commit is read with."""
+    outputs = (ROOT / 'docs' / 'reference' / 'outputs.md').read_text(encoding='utf-8')
+    assert [key for key in ('meta.repository', 'meta.dbt_vars') if f'`{key}`' not in outputs] == []

@@ -26,11 +26,14 @@ use crate::graph::{self, EdgeKind, Flow, NodeKind};
 use crate::names;
 use crate::python::{key, string};
 
+pub(crate) mod query;
+
 use super::file::{File, OpenError};
 use super::node::{Edge, Node, Step};
 
 /// The node kinds that are relations.
-pub const RELATION_KINDS: [&str; 5] = ["source", "table", "model", "seed", "snapshot"];
+/// A `file` is the files a table function reads by their path (`read_parquet('x/*.parquet')`).
+pub const RELATION_KINDS: [&str; 6] = ["source", "table", "model", "seed", "snapshot", "file"];
 
 /// When several nodes describe one physical relation (a seed and the dbt source that reads it),
 /// SQL that names the relation resolves to the first kind in this order.
@@ -41,6 +44,7 @@ pub fn priority(kind: &str) -> u8 {
         "snapshot" => 2,
         "seed" => 3,
         "table" => 4,
+        "file" => 5,
         _ => 9,
     }
 }
@@ -358,7 +362,7 @@ impl Graph {
     }
 
     /// The edges at `node` that leave it or arrive, of kind `kind` if given.
-    fn adjacent(
+    pub(crate) fn adjacent(
         &self,
         py: Python<'_>,
         node: &Bound<'_, PyAny>,
@@ -387,7 +391,7 @@ impl Graph {
             .collect()
     }
 
-    fn node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<Option<Py<Node>>> {
+    pub(crate) fn node(&self, py: Python<'_>, id: &Bound<'_, PyAny>) -> PyResult<Option<Py<Node>>> {
         Ok(self
             .nodes
             .bind(py)
@@ -442,7 +446,7 @@ impl Graph {
     }
 
     /// `add_node`: adds `node`, or merges it into the node with its id.
-    fn merge_node(&self, py: Python<'_>, node: &Bound<'_, Node>) -> PyResult<Py<Node>> {
+    pub(crate) fn merge_node(&self, py: Python<'_>, node: &Bound<'_, Node>) -> PyResult<Py<Node>> {
         // A kind that cannot be hashed is refused, as testing it against the set of relation
         // kinds refuses it.
         node.borrow().kind.bind(py).hash()?;
@@ -711,19 +715,54 @@ impl Graph {
             .map(|n| n.clone_ref(py)))
     }
 
-    fn label_of<'py>(
+    pub(crate) fn label_of<'py>(
+        &self,
+        py: Python<'py>,
+        node: &Bound<'py, Node>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // A column is its parent's label and its own name. The parents are followed in a loop
+        // and a column met twice is taken to have none, so columns that name each other as
+        // parent, or a very long chain of them, are labelled instead of recursing forever.
+        let mut names = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut current = node.clone();
+        let mut base = None;
+        loop {
+            let this = current.borrow();
+            if !kind_is(py, &this, "column") {
+                drop(this);
+                base = Some(self.plain_label(py, &current)?);
+                break;
+            }
+            names.push(this.name.bind(py).clone());
+            seen.insert(current.as_ptr() as usize);
+            match self.parent(py, &this)? {
+                Some(parent) if !seen.contains(&(parent.as_ptr() as usize)) => {
+                    drop(this);
+                    current = parent.into_bound(py);
+                }
+                _ => break,
+            }
+        }
+        let mut names = names.into_iter().rev();
+        let mut label = match base {
+            Some(base) => base,
+            None => names.next().expect("a column was met"),
+        };
+        for name in names {
+            label = label.add(".")?.add(name)?;
+        }
+        Ok(label)
+    }
+
+    /// The label of a node that is not a column.
+    fn plain_label<'py>(
         &self,
         py: Python<'py>,
         node: &Bound<'py, Node>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let this = node.borrow();
         let name = this.name.bind(py).clone();
-        if kind_is(py, &this, "column") {
-            return match self.parent(py, &this)? {
-                Some(parent) => self.label_of(py, parent.bind(py))?.add(".")?.add(name),
-                None => Ok(name),
-            };
-        }
         let attrs = this.attrs.bind(py);
         let attr = |key: &str| -> PyResult<Option<Bound<'py, PyAny>>> {
             match attr_get(attrs, key)? {
@@ -744,7 +783,7 @@ impl Graph {
         }
     }
 
-    fn parent(&self, py: Python<'_>, node: &Node) -> PyResult<Option<Py<Node>>> {
+    pub(crate) fn parent(&self, py: Python<'_>, node: &Node) -> PyResult<Option<Py<Node>>> {
         if node.parent.bind(py).is_truthy()? {
             self.node(py, node.parent.bind(py))
         } else {
@@ -752,7 +791,7 @@ impl Graph {
         }
     }
 
-    fn column_node(
+    pub(crate) fn column_node(
         &self,
         py: Python<'_>,
         parent: &Bound<'_, PyAny>,
@@ -871,7 +910,7 @@ impl Graph {
 
     #[pyo3(signature = (parent, name, *, data_type=None, description=None, origin=None, attrs=None))]
     #[allow(clippy::too_many_arguments)]
-    fn add_column(
+    pub(crate) fn add_column(
         slf: &Bound<'_, Self>,
         parent: &Bound<'_, Node>,
         name: &Bound<'_, PyString>,
@@ -933,7 +972,7 @@ impl Graph {
     /// Add an edge, or merge `attrs` into an existing one of the same kind between the same
     /// nodes. Self-loops are ignored and return None.
     #[pyo3(signature = (source, target, kind, **attrs))]
-    fn add_edge(
+    pub(crate) fn add_edge(
         &self,
         py: Python<'_>,
         source: &Bound<'_, PyString>,
@@ -1186,8 +1225,8 @@ impl Graph {
     }
 
     /// Whether something in the graph builds `relation`: a model, seed or snapshot, a file of
-    /// its own, a task, or SQL that gives its columns expressions. A source, or a table the
-    /// graph only reads, is not built.
+    /// its own, a task, or SQL that gives its columns expressions. A source, or a table or files
+    /// the graph only reads, is not built.
     fn built(&self, py: Python<'_>, relation: &Bound<'_, Node>) -> PyResult<bool> {
         let this = relation.borrow();
         if !is_relation_kind(py, &this) || kind_is(py, &this, "source") {
@@ -1496,7 +1535,7 @@ impl Graph {
             // A subclass of the graph, of nodes or of edges may write its own `to_dict`, and
             // graph.json says what `to_dict` says.
             let document = slf.call_method0("to_dict")?;
-            let mut encoder = super::encode::Encoder::new();
+            let mut encoder = crate::write::encode::Encoder::indented();
             encoder.value(&document, 0)?;
             encoder.out.push(b'\n');
             encoder.out
@@ -1648,7 +1687,7 @@ impl Graph {
 
 impl Graph {
     /// Whether `slf` is a `Graph` itself, not an instance of a subclass.
-    fn is_exact(slf: &Bound<'_, Self>) -> bool {
+    pub(crate) fn is_exact(slf: &Bound<'_, Self>) -> bool {
         slf.get_type().is(slf.py().get_type::<Self>())
     }
 
@@ -1785,20 +1824,29 @@ impl Graph {
         max_depth: Option<i128>,
         impact: bool,
     ) -> PyResult<Bound<'py, PyList>> {
+        let (traversal, visits) = self.walk_visits(py, node, max_depth, impact)?;
+        self.steps(py, traversal.get(), visits)
+    }
+
+    /// What `walk` reports, as visits of the index the walk ran over.
+    fn walk_visits(
+        &self,
+        py: Python<'_>,
+        node: &Bound<'_, Node>,
+        max_depth: Option<i128>,
+        impact: bool,
+    ) -> PyResult<(Py<Traversal>, Vec<graph::Visit>)> {
         let traversal = self.traversal(py)?;
-        let traversal = traversal.get();
+        let index = traversal.get();
         let starts: Vec<String> = self
             .expand(py, node)?
             .iter()
             .map(|id| Ok(key(id.cast::<PyString>()?)?.into_owned()))
             .collect::<PyResult<_>>()?;
         let column = kind_is(py, &node.borrow(), "column");
-        let ordinals: Vec<u32> = starts
-            .iter()
-            .filter_map(|id| traversal.core.node(id))
-            .collect();
+        let ordinals: Vec<u32> = starts.iter().filter_map(|id| index.core.node(id)).collect();
         let depth = native_depth(max_depth);
-        let core = Arc::clone(&traversal.core);
+        let core = Arc::clone(&index.core);
         let visits = py.detach(|| {
             if impact {
                 core.impact(&ordinals, depth, column)
@@ -1806,7 +1854,7 @@ impl Graph {
                 core.trace(&ordinals, depth, column)
             }
         });
-        self.steps(py, traversal, visits)
+        Ok((traversal, visits))
     }
 
     fn sorted_nodes(&self, py: Python<'_>) -> PyResult<Vec<Py<Node>>> {
@@ -1906,7 +1954,7 @@ impl Graph {
                 ));
             }
             Err(OpenError::Syntax { message, at }) => {
-                return Err(crate::model::file::decode_error(
+                return Err(crate::json::python::decode_error(
                     py,
                     bytes.as_bytes(),
                     &format!("{source} is not valid JSON: {message}"),

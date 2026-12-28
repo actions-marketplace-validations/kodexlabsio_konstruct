@@ -13,11 +13,13 @@ Metrics come from three places:
 - the metrics of dbt's semantic layer (MetricFlow), and the measures of Looker views and Power BI
   semantic models, which people define there;
 - **proposals** that Konstruct reads from the code itself where nothing defines a metric: a column
-  whose SQL aggregates with ``SUM``, ``COUNT`` or ``AVG`` in a relation with a grain, a numeric
-  column of an entity's relation, named as a measure, that holds one value per row rather than an
-  aggregate or a value repeated from a coarser grain, and the count of each entity. A proposal is
-  always ``inferred`` and has no status: nothing has defined, agreed or approved it. A minimum, a
-  maximum, a median, a rate, a share and a key are never proposed.
+  whose SQL aggregates with ``SUM``, ``COUNT`` or ``AVG``, or is a ratio of such aggregates; a
+  numeric column named as a measure, in an entity's relation or computed by a model's SQL, that
+  holds one value per row rather than an aggregate or a value repeated from a coarser grain; a 0/1
+  or true/false flag a model computes; and the count of each entity. Its grain is the entity its
+  relation holds, else what its relation is grouped by, so a daily or status rollup is a metric
+  too. A proposal is always ``inferred`` and has no status: nothing has defined, agreed or
+  approved it. A minimum, a maximum, a median, a window and a key are never proposed.
 
 A metric's grain and entity are read from the relation that holds it unless its definition states
 the grain, and ``grain_confidence`` says which.
@@ -29,6 +31,7 @@ import copy
 import functools
 import heapq
 import re
+import shlex
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -62,18 +65,23 @@ if TYPE_CHECKING:
 _MEASURE_WORDS = re.compile(
     r'(?:^|_)(?:amount|amt|revenue|sales|price|cost|costs|total|subtotal|quantity|qty|value|balance|fee|'
     r'fees|tax|discount|spend|profit|margin|income|payment|payments|count|number|num|units|weight|'
-    r'duration|minutes|seconds|hours|days|points|score)(?:_|$)',
+    r'duration|minutes|seconds|hours|days|points|score|mrr|arr|gmv|volume|refund|refunds|shipping|'
+    r'tokens|cogs|charge|charges|earnings|cents)(?:_|$)',
     re.IGNORECASE,
 )
 # Values that are not added up: a rate, a share, a ratio, an average or an extreme.
 _NOT_ADDED = re.compile(
     r'(?:^|_)(?:rate|ratio|pct|percent|percentage|share|avg|average|mean|median|min|max|first|last|'
     r'latest|earliest|rank|score|index|year|month|day|date|time|at|on|flag|is|has|largest|smallest|'
-    r'highest|lowest|typical)(?:_|$)',
+    r'highest|lowest|typical|row|rn|seq|sequence|version|reference|ref|phone|zip|postcode)(?:_|$)',
     re.IGNORECASE,
 )
 # Values that summing across rows does not give: a price is per unit, a balance is a snapshot.
 _NOT_SUMMED = re.compile(r'(?:^|_)(?:price|prices|balance|balances|per|unit)(?:_|$)', re.IGNORECASE)
+_PASSED_ON = re.compile(
+    r'^\s*(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|[\w$]+)(?:\.(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|[\w$]+))*\s*$'
+)
+"""SQL that is a column and nothing more (``shop.main."raw_orders#1/1".amount``)."""
 STAGED = re.compile(r'^(?:stg|staging|base|src|raw|int)_', re.IGNORECASE)
 _NUMERIC = re.compile(
     r'^(?:tiny|small|big|huge|u)?int|^integer|^decimal|^numeric|^number|^float|^double|^real|^money|^bigint',
@@ -83,8 +91,12 @@ _AGGREGATES: dict[type[exp.Expr], tuple[str, bool]] = {
     exp.Sum: ('sum', True),
     exp.Count: ('count', True),
     exp.Avg: ('average', False),
+    exp.Max: ('maximum', False),
+    exp.Min: ('minimum', False),
 }
 """The aggregates a proposal is made from, with whether what they give adds up across groups."""
+_WHEN = re.compile(r'(?:^|_)(?:date|day|time|timestamp|ts|at|on|month|year|week|dt)(?:_|$)', re.IGNORECASE)
+"""A column named for when something happened: its maximum or minimum is a date, not a number."""
 _TOOLS = {'looker': ('looker', 'Looker view'), 'powerbi': ('power bi', 'Power BI table')}
 """Konstruct's own BI inputs, whose measures are read from what people wrote in the tool."""
 _PENALTY = {'verified': 0, 'declared': 1, 'inferred': 2}
@@ -381,7 +393,9 @@ def metrics(
     ontology = ontology or derive(graph)
     found = all_metrics(graph, ontology, name=name)
     if name is not None and not found:
-        raise _unknown('metric', name, [m.name for m in all_metrics(graph, ontology, named=True)])
+        raise _shadowed(graph, name) or _unknown(
+            'metric', name, [m.name for m in all_metrics(graph, ontology, named=True)]
+        )
     shown = found if limit is None else found[: max(limit, 0)]
     return Metrics(name, shown, total=len(found))
 
@@ -392,6 +406,7 @@ def all_metrics(
     *,
     entity: str | None = None,
     name: str | None = None,
+    names: Sequence[str] | None = None,
     named: bool = False,
     compose: bool = True,
 ) -> list[Metric]:
@@ -401,11 +416,13 @@ def all_metrics(
     metric's formula is composed only once it is kept; ``named`` keeps every metric but composes
     none, for the names alone. With ``compose`` false, the columns that hold a proposal or that a
     semantic-layer or BI metric reads are listed by label and graph id but no formula is
-    composed, for a reader that has every column's formula already, such as graph.html."""
+    composed, for a reader that has every column's formula already, such as graph.html. With
+    ``names``, only the metrics any of them names, in one pass."""
     from konstruct.analysis.explain import Explainer
 
-    wanted = name.strip().lower() if name is not None else ''
-    named_as = matcher(wanted) if name is not None else None
+    asked = [name] if name is not None else list(names) if names is not None else None
+    wanted = [n.strip().lower() for n in asked] if asked is not None else None
+    named_as = [matcher(w) for w in wanted] if wanted is not None else None
 
     def keep(title: str | None, synonyms: list[str], columns: list[str], grain: str | None) -> bool:
         """Whether a metric is asked for; with no title, whether any metric of ``grain`` can be."""
@@ -413,10 +430,13 @@ def all_metrics(
             return False
         if named_as is None or title is None:
             return True
-        return any(named_as(n) for n in (title, *synonyms)) or wanted in (c.lower() for c in columns)
+        held = {c.lower() for c in columns}
+        return any(m(n) for m in named_as for n in (title, *synonyms)) or any(w in held for w in wanted or [])
 
     holders = entity_holders(graph, ontology)
-    defined = [_from_measure(graph, m) for m in ontology.measures]
+    # The terms of dbt's semantic layer are listed as its metrics (:func:`_semantic_layer`), once.
+    layer = {n.name for n in graph.nodes.values() if n.kind == 'term' and n.attrs.get('dbt_metric')}
+    defined = [_from_measure(graph, m) for m in ontology.measures if m.name not in layer]
     defined = [m for m in defined if keep(m.name, m.synonyms, [c.column for c in m.columns], m.entity)]
     column_of: Callable[[Node], MeasureColumn] = (
         functools.partial(measure_column, graph, Explainer(graph))
@@ -490,19 +510,24 @@ def _from_measure(graph: Graph, measure: Measure) -> Metric:
 def _aggregation(formula: str | None, graph: Graph) -> tuple[str | None, bool | None]:
     """What the formula's outermost function aggregates with, through a COALESCE, a cast or a
     rounding; a sum or count of a CASE (a sum over some rows) is still a sum or a count."""
-    if not formula or not re.search(r'\b(?:SUM|COUNT|AVG)\s*\(', formula, re.IGNORECASE):
+    if not formula or not re.search(r'\b(?:SUM|COUNT|AVG|MAX|MIN)\s*\(', formula, re.IGNORECASE):
         return None, None
     dialect = graph.meta.get('dialect')
-    try:
-        node = sqlglot.parse_one(formula, read=dialect if isinstance(dialect, str) else None)
-    except PARSE_ERRORS:
+    node = _parsed(formula, dialect if isinstance(dialect, str) else None)
+    if node is None:
         # A BI tool's formula (LookML's ${TABLE}) is not SQL: read its outermost function alone.
         outer = _OUTER.match(formula.strip())
         if outer is None or not _balanced(outer[2]):
             return None, None
         word = outer[1].upper()
         distinct = word == 'COUNT' and outer[2].lstrip().upper().startswith('DISTINCT ')
-        return {'SUM': ('sum', True), 'COUNT': ('count', not distinct), 'AVG': ('average', False)}[word]
+        return {
+            'SUM': ('sum', True),
+            'COUNT': ('count', not distinct),
+            'AVG': ('average', False),
+            'MAX': ('maximum', False),
+            'MIN': ('minimum', False),
+        }[word]
     while isinstance(node, exp.Paren | exp.Cast | exp.Round | exp.Alias | exp.Coalesce):
         node = node.this
     found = _AGGREGATES.get(type(node))
@@ -514,7 +539,30 @@ def _aggregation(formula: str | None, graph: Graph) -> tuple[str | None, bool | 
     return aggregation, additive
 
 
-_OUTER = re.compile(r'^(SUM|COUNT|AVG)\s*\((.*)\)$', re.IGNORECASE | re.DOTALL)
+_OUTER = re.compile(r'^(SUM|COUNT|AVG|MAX|MIN)\s*\((.*)\)$', re.IGNORECASE | re.DOTALL)
+
+
+def _extreme_number(column: Node, expression: str, graph: Graph) -> bool:
+    """Whether the maximum or minimum ``column`` holds is a business number (``MAX(total_rooms)``),
+    not when something happened or a name: its type, where known, is numeric, it or what it
+    aggregates is named as a measure, neither is named for a date or time, and nothing in it is
+    cast to another type or read as a date."""
+    if column.data_type is not None and not _NUMERIC.search(column.data_type.strip()):
+        return False
+    dialect = graph.meta.get('dialect')
+    tree = _parsed(expression, dialect if isinstance(dialect, str) else None)
+    if tree is None:
+        return False
+    found = tree.find(exp.Max, exp.Min)
+    inner = found.this if found is not None else None
+    if inner is None:
+        return False
+    names = [column.name, *(c.name for c in inner.find_all(exp.Column))]
+    if any(_WHEN.search(n) for n in names) or not any(_MEASURE_WORDS.search(n) for n in names):
+        return False
+    if any(not c.to.is_type(*exp.DataType.NUMERIC_TYPES) for c in inner.find_all(exp.Cast)):
+        return False
+    return inner.find(exp.TsOrDsToDate, exp.Date, exp.StrToDate, exp.StrToTime) is None
 
 
 def _balanced(text: str) -> bool:
@@ -532,9 +580,8 @@ def _row_level(expression: Any, graph: Graph) -> bool:
     if not isinstance(expression, str):
         return True
     dialect = graph.meta.get('dialect')
-    try:
-        tree = sqlglot.parse_one(expression, read=dialect if isinstance(dialect, str) else None)
-    except PARSE_ERRORS:
+    tree = _parsed(expression, dialect if isinstance(dialect, str) else None)
+    if tree is None:
         return False
     return tree.find(exp.AggFunc, exp.Window) is None
 
@@ -628,8 +675,14 @@ def _proposals(
         if relation.kind not in RELATION_KINDS:
             continue
         grain = grain_of(relation)
-        if grain is None or not keep(None, [], [], grain):
+        if not keep(None, [], [], grain):
             continue
+        # A relation with no entity's grain has the grain of its grouping: a daily, monthly,
+        # cohort or status rollup is a business number as much as a customer's lifetime value.
+        grouping = None if grain is not None else _grouping(graph, relation)
+        # Columns of one entity's grain may compute one metric across relations; at any other
+        # grain a metric is its relation's own.
+        scope = grain if grain is not None else relation.id
         for column in graph.columns_of(relation.id):
             if (
                 column.id in taken
@@ -637,29 +690,46 @@ def _proposals(
                 or id_like(column.name)
                 or '.' in column.name
                 or column.attrs.get('documented_only')  # in the YAML, not in the model's SQL
+                or (grouping is not None and _grouped_by(graph, relation, column))
             ):
                 continue
-            name = _proposed_name(column.name, grain)
+            name = (
+                _proposed_name(column.name, grain)
+                if grain is not None
+                else _rollup_name(column, grouping, relation)
+            )
             if not keep(name, [], [graph.label(column)], grain):
                 continue  # before reading its SQL, so a question about one metric reads little
             expression = column.attrs.get('expression')
+            # A column that only passes another on is that column's number, proposed where it is
+            # computed; an entity's relation is where its measures are read, so it keeps them.
+            sql = expression if isinstance(expression, str) and not _PASSED_ON.match(expression) else None
             # The build inlines CTEs and subqueries, so the column's own SQL shows its aggregate.
             aggregation, additive = _aggregation(expression if isinstance(expression, str) else None, graph)
             note = None
+            if aggregation in ('maximum', 'minimum') and not _extreme_number(column, str(expression), graph):
+                continue  # the latest date or the first name of a group: not a business number
             if aggregation is not None:
                 source = 'aggregate'
                 # Columns of one grain whose SQL, with CTEs inlined, is the same compute one metric.
-                key = (source, grain, str(expression))
+                key = (source, scope, str(expression))
+            elif sql is not None and _of_aggregates(sql, graph):
+                # A rate or a share of aggregates (``SUM(paid) / COUNT(*)``): a number, never summed.
+                source, key, additive = 'aggregate', ('aggregate', scope, sql), False
+                note = 'a ratio of aggregates: a sum of it over rows is not a total'
             elif (
-                relation.id in holders
+                (relation.id in holders or sql is not None)
                 and _named_as_measure(column)
                 and _row_level(expression, graph)
-                and _repeated(graph, column, grain, grain_of) is None
+                and (grain is None or _repeated(graph, column, grain, grain_of) is None)
             ):
-                source, key = 'measure column', ('measure column', grain, column.name.lower())
+                source, key = 'measure column', ('measure column', scope, column.name.lower())
                 additive = None if _NOT_SUMMED.search(column.name) else True
                 if additive is None:
                     note = 'a price or a balance: a sum of it over rows is not a total'
+            elif sql is not None and _flag(column, sql, graph):
+                # A 0/1 or true/false flag, one value per row: which rows it marks is a number.
+                source, key, additive = 'flag', ('flag', scope, column.name.lower()), True
             else:
                 continue
             candidate = found.get(key)
@@ -672,8 +742,12 @@ def _proposals(
                         proposed=True,
                         definition=column.description,
                         entity=grain,
-                        grain=f'one row per {grain}',
-                        grain_confidence='inferred',
+                        grain=f'one row per {grain}'
+                        if grain is not None
+                        else f'one row per {" and ".join(grouping)}'
+                        if grouping
+                        else None,
+                        grain_confidence='inferred' if grain is not None or grouping else None,
                         aggregation=aggregation,
                         additive=additive,
                         evidence=[note] if note else [],
@@ -715,14 +789,20 @@ def _proposals(
         if not candidate.columns:
             continue
         how = {
-            'aggregate': f'aggregates with {(metric.aggregation or "").upper()} in',
+            'aggregate': f'aggregates with {(metric.aggregation or "").upper()} in'
+            if metric.aggregation
+            else 'a ratio of aggregates in',
             'measure column': 'a numeric column named as a measure, one value per row:',
+            'flag': 'a flag, one value per row:',
         }[metric.source]
-        metric.evidence = [
-            f'proposed from the code: {how} {", ".join(labels)}',
-            f'grain from the relation that holds {metric.entity!r}',
-            *metric.evidence,
-        ]
+        grained = (
+            f'grain from the relation that holds {metric.entity!r}'
+            if metric.entity
+            else 'grain from its GROUP BY'
+            if metric.grain
+            else 'one value per row of its relation, or one total'
+        )
+        metric.evidence = [f'proposed from the code: {how} {", ".join(labels)}', grained, *metric.evidence]
         if named:
             continue
         metric.columns = sorted((column_of(c) for c in candidate.columns), key=lambda c: c.column)
@@ -734,6 +814,133 @@ def _bare(graph: Graph, column: Node) -> MeasureColumn:
     """``column`` as a column holding a measure, by label and graph id only: no formula is
     composed, so none is claimed complete."""
     return MeasureColumn(column=graph.label(column), formula=None, complete=False, id=column.id)
+
+
+def _grouping(graph: Graph, relation: Node) -> list[str] | None:
+    """What a relation is grouped by, when its GROUP BY groups by its own columns alone, each by
+    its name, or by its entity's for a key: the grouping with the most of them, if several queries
+    in it group. None when it is not grouped by its own columns."""
+    conditions = [str(c) for c in relation.attrs.get('conditions') or [] if str(c).startswith('GROUP BY: ')]
+    if not conditions:
+        return None
+    own = {
+        str(c.attrs['expression']): c.name
+        for c in graph.columns_of(relation.id)
+        if isinstance(c.attrs.get('expression'), str)
+    }
+    found: list[list[str]] = []
+    for condition in conditions:
+        parts = _split(condition.split(': ', 1)[1])
+        names = [own.get(part) for part in parts]
+        if parts and all(names):
+            # A key's column names its entity: grouped by customer_id, one row per customer.
+            found.append(sorted({entity_name(str(n)) if id_like(str(n)) else str(n) for n in names}))
+    return max(found, key=lambda g: (len(g), g)) if found else None
+
+
+def _grouped_by(graph: Graph, relation: Node, column: Node) -> bool:
+    """Whether ``column`` is one of what its relation is grouped by."""
+    expression = column.attrs.get('expression')
+    return isinstance(expression, str) and any(
+        expression in _split(str(c).split(': ', 1)[1])
+        for c in relation.attrs.get('conditions') or []
+        if str(c).startswith('GROUP BY: ')
+    )
+
+
+def _split(text: str) -> list[str]:
+    """``text`` split at its commas outside brackets and quotes."""
+    parts, depth, quote, start = [], 0, '', 0
+    for at, char in enumerate(text):
+        if quote:
+            quote = '' if char == quote else quote
+        elif char in '\'"':
+            quote = char
+        elif char in '([':
+            depth += 1
+        elif char in ')]':
+            depth -= 1
+        elif char == ',' and depth == 0:
+            parts.append(text[start:at].strip())
+            start = at + 1
+    parts.append(text[start:].strip())
+    return [p for p in parts if p]
+
+
+def _rollup_name(column: Node, grouping: list[str] | None, relation: Node) -> str:
+    """A proposal's name at a grain no entity has, with its relation's, as the same column of two
+    rollups is two numbers: ``revenue by order date (daily_revenue)``, ``total revenue (summary)``."""
+    words = _proposed_name(column.name, None)
+    if grouping:
+        words += f' by {" and ".join(g.lower().replace("_", " ") for g in grouping)}'
+    return f'{words} ({relation.name})'
+
+
+@functools.lru_cache(maxsize=8192)
+def _parsed(sql: str, dialect: str | None) -> exp.Expr | None:
+    """``sql`` parsed once, for every test of what a column computes to read; None when it does not
+    parse. The tree is shared, so no caller changes it."""
+    try:
+        return sqlglot.parse_one(sql, read=dialect)
+    except PARSE_ERRORS:
+        return None
+
+
+def _of_aggregates(expression: str, graph: Graph) -> bool:
+    """Whether a column's SQL is arithmetic of aggregates with no window: a rate, a share or a
+    ratio of totals, which is a number of its relation's grain."""
+    dialect = graph.meta.get('dialect')
+    tree = _parsed(expression, dialect if isinstance(dialect, str) else None)
+    if tree is None:
+        return False
+    tree = _unwrapped(tree)
+    # Arithmetic at the top, or a CASE choosing between such numbers (a rate where its denominator
+    # is not zero): a CASE over a count that gives ``'returning'`` or ``'new'`` is a label.
+    if isinstance(tree, exp.Case):
+        results = [i.args.get('true') for i in tree.args.get('ifs') or []] + [tree.args.get('default')]
+        numbers = [r for r in results if r is not None and not (isinstance(r, exp.Null))]
+        if not numbers or any(isinstance(r, exp.Literal) and r.is_string for r in numbers):
+            return False
+        arithmetic = any(isinstance(_unwrapped(r), exp.Div | exp.Mul | exp.Add | exp.Sub) for r in numbers)
+    else:
+        arithmetic = isinstance(tree, exp.Div | exp.Mul | exp.Add | exp.Sub)
+    return (
+        arithmetic
+        and tree.find(exp.Window) is None
+        and any(type(node) in _AGGREGATES for node in tree.find_all(exp.AggFunc))
+    )
+
+
+def _unwrapped(tree: exp.Expr) -> exp.Expr:
+    while isinstance(tree, exp.Paren | exp.Cast | exp.Round | exp.Coalesce):
+        tree = tree.this
+    return tree
+
+
+def _flag(column: Node, expression: str, graph: Graph) -> bool:
+    """Whether a column's own SQL marks rows one by one: a CASE or IF whose every result is 0, 1,
+    true or false, or any SQL with no aggregate in a column named as a flag (``is_paid``)."""
+    dialect = graph.meta.get('dialect')
+    tree = _parsed(expression, dialect if isinstance(dialect, str) else None)
+    if tree is None:
+        return False
+    if tree.find(exp.AggFunc, exp.Window) is not None:
+        return False
+    while isinstance(tree, exp.Paren | exp.Cast | exp.Coalesce):
+        tree = tree.this
+    if isinstance(tree, exp.Case | exp.If):
+        results = (
+            [i.args.get('true') for i in tree.args.get('ifs') or []]
+            if isinstance(tree, exp.Case)
+            else [tree.args.get('true')]
+        )
+        results.append(tree.args.get('default') if isinstance(tree, exp.Case) else tree.args.get('false'))
+        return all(
+            r is None or isinstance(r, exp.Boolean) or (isinstance(r, exp.Literal) and r.this in ('0', '1'))
+            for r in results
+        ) and any(r is not None for r in results)
+    # A column named as a flag that the model computes is one, whatever SQL decides it.
+    return re.match(r'(?:is|has|was|did|can)_', column.name, re.IGNORECASE) is not None
 
 
 def _named_as_measure(column: Node) -> bool:
@@ -758,8 +965,19 @@ def _semantic_layer(
     named: bool,
     column_of: Callable[[Node], MeasureColumn],
 ) -> list[Metric]:
-    """The metrics dbt's semantic layer defines, each over the model its semantic model reads."""
+    """The metrics dbt's semantic layer defines, each over the model its semantic model reads, but
+    those whose name a term of the project's own declares.
+
+    Where the build made the metric a business term, the term's formula and filters are the
+    metric's: composed to the model's columns, with each filter template rendered to the column it
+    names, a filter it could not render kept as dbt writes it, and no formula where SQL cannot state
+    one from the model alone (a cumulative metric, a ratio of an input offset in time)."""
     entities = set(holders.values())
+    terms: dict[tuple[str, str | None], Node] = {}
+    for node in graph.nodes.values():
+        declared = node.attrs.get('dbt_metric') if node.kind == 'term' else None
+        if isinstance(declared, dict):
+            terms.setdefault((str(declared.get('name')), node.path), node)
     result = []
     for item in graph.meta.get('dbt_metrics') or []:
         if not isinstance(item, dict):
@@ -773,7 +991,17 @@ def _semantic_layer(
         labels = [graph.label(column)] if column is not None else []
         if not keep(title, [str(item.get('name'))], labels, grain):
             continue
-        if agg:
+        term = terms.get((str(item.get('name')), item.get('path')))
+        if term is None and _shadowing(graph, item) is not None:
+            # That term is the metric, with its own filters, and none of dbt's.
+            continue
+        filters = [str(f) for f in item.get('filters') or []]
+        if term is not None:
+            formula = term.attrs.get('formula') or None
+            filters = [
+                str(f) for f in [*term.attrs.get('filters', []), *term.attrs.get('unread_filters', [])]
+            ]
+        elif agg:
             formula = aggregate_sql(agg, graph.label(column) if column is not None else expr)
         else:
             formula = expr or None  # a derived or ratio metric, as dbt writes its expression
@@ -794,7 +1022,7 @@ def _semantic_layer(
                 entity=grain,
                 grain=f'one row per {grain}' if grain else None,
                 grain_confidence='inferred' if grain else None,
-                filters=[str(f) for f in item.get('filters') or []],
+                filters=filters,
                 formula=formula,
                 aggregation=aggregation,
                 additive=additive,
@@ -874,18 +1102,24 @@ def relate(graph: Graph, start: str, end: str, ontology: Ontology | None = None)
     Raises:
         konstruct.QueryError: ``start`` or ``end`` is no entity.
     """
+    from konstruct.semantics.foreign_keys import connect
+
     ontology = ontology or derive(graph)
     names = [e.name for e in ontology.entities]
     first, last = ontology.entity(start), ontology.entity(end)
-    if first is None:
-        raise _unknown('entity', start, names)
-    if last is None:
+    if first is None or last is None:
+        # No entity for a table: its declared foreign keys still join it to another.
+        joined = connect(graph, ontology, start, end)
+        if joined is not None:
+            return joined
+        if first is None:
+            raise _unknown('entity', start, names)
         raise _unknown('entity', end, names)
     if first.name == last.name:
         return Connection(first.name, last.name, True, cardinality='one-to-one', confidence=first.confidence)
     path = shortest(ontology, first.name, last.name, rows(graph, ontology))
     if path is None:
-        return Connection(first.name, last.name, False)
+        return connect(graph, ontology, first.name, last.name) or Connection(first.name, last.name, False)
     hops = [hop(r, forward) for r, forward in path]
     order = {c: i for i, c in enumerate(CONFIDENCES)}
     checks = {h.check for h in hops}
@@ -1255,6 +1489,35 @@ def _joins(graph: Graph, ontology: Ontology, path: list[tuple[Relationship, bool
         at = joins.follow(at, relationship, walked_forward) if at is not None else None
     dialect = graph.meta.get('dialect')
     return joins.text(dialect if isinstance(dialect, str) else None) if at is not None else None
+
+
+def _shadowing(graph: Graph, item: dict[str, Any]) -> Node | None:
+    """The term of definitions.yml, a vocabulary or Ossie with the name of the dbt metric ``item``:
+    the project's own definition, which the build kept in the metric's place."""
+    own = graph.nodes.get(f'term.{definitions.slug(str(item.get("label") or item.get("name")))}')
+    return own if own is not None and own.kind == 'term' and not own.attrs.get('dbt_metric') else None
+
+
+def _shadowed(graph: Graph, name: str) -> QueryError | None:
+    """Why ``name`` finds no metric when it names a dbt metric whose place a term of the project
+    took that is no measure: neither is a metric, and a near name would not be the one meant."""
+    from konstruct.analysis.query import QueryError
+
+    named_as = matcher(name.strip().lower())
+    for item in graph.meta.get('dbt_metrics') or []:
+        if not isinstance(item, dict) or not any(named_as(str(item.get(k) or '')) for k in ('name', 'label')):
+            continue
+        own = _shadowing(graph, item)
+        if own is None:
+            continue
+        where = f' ({own.path})' if own.path else ''
+        return QueryError(
+            f"{name!r} is the project's own term {own.name!r}{where}, which takes the place of dbt's metric "
+            f'{item.get("name")!r} ({item.get("path")}) and is no measure, so neither is a metric: give the '
+            'term `kind: measure` and the column that holds it, or rename the term to use the dbt metric',
+            hint=f'`konstruct define {shlex.quote(own.name)}`',
+        )
+    return None
 
 
 def _unknown(kind: str, name: str, names: list[str]) -> QueryError:

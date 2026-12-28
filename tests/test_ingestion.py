@@ -211,9 +211,11 @@ def test_a_meltano_task_pairs_each_extractor_with_the_loader_after_it() -> None:
     text = (
         f'plugins:\n  extractors:\n{extractors}  loaders:\n{loaders}jobs:\n- name: j\n  tasks: ["{task}"]\n'
     )
-    start = time.process_time()
+    # The read is the calling thread's own work: process time would also count threads an earlier
+    # test in this worker left running, which is how this failed on a busy runner.
+    start = time.thread_time()
     reading = read('meltano', 'meltano.yml', text)
-    assert time.process_time() - start < 2
+    assert time.thread_time() - start < 2
     assert {f.task.split()[1] for f in reading.feeds} == {'target-0'} and len(reading.feeds) == 2_000
 
 
@@ -338,6 +340,7 @@ def test_discovery_reads_only_the_formats_it_knows(name: str, text: str, kind: s
     assert kind_of(name, text) == kind
 
 
+@pytest.mark.timing
 def test_discovery_is_linear_in_blank_lines() -> None:
     """A pattern anchored at each line that also matches newlines rescans the rest of the file
     from every line: quadratic, about 6 s here."""
@@ -1294,6 +1297,7 @@ def test_a_debezium_jdbc_sink_placeholder_that_is_not_known(
     ]
 
 
+@pytest.mark.timing
 def test_properties_discovery_is_linear_in_blank_lines() -> None:
     import time
 
@@ -1399,6 +1403,7 @@ def sink_routed(topics: str, regex: str, replacement: str = 'x', transforms: int
     return json.dumps({'name': 'c', 'config': config})
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize(
     'regex',
     [
@@ -1850,6 +1855,7 @@ def test_a_lakeflow_destination_from_a_bundle_variable_is_not_a_name() -> None:
     )
 
 
+@pytest.mark.timing
 def test_dms_patterns_match_in_linear_time() -> None:
     """A selection pattern of many wildcards against a long name would backtrack for hours as a
     regular expression."""
@@ -1881,8 +1887,12 @@ def test_dms_patterns_match_in_linear_time() -> None:
 
 def test_dms_mappings_with_thousands_of_rules() -> None:
     """Selections and transformations that name their tables are looked up, not each checked
-    against every other; patterns against thousands of selections are a problem."""
-    import time
+    against every other; patterns against thousands of selections are a problem. CPU time of the
+    reading, the best of three runs after a collection of what the tests before it left, as a
+    collection of garbage or another thread can slow any one run."""
+    import gc
+
+    from .conftest import cpu_seconds
 
     def rule(kind: str, schema: str, table: str, **more: str) -> dict[str, Any]:
         return {'rule-type': kind, 'object-locator': {'schema-name': schema, 'table-name': table}, **more}
@@ -1897,9 +1907,15 @@ def test_dms_mappings_with_thousands_of_rules() -> None:
         )
         for i in range(3_000)
     ]
-    start = time.process_time()
+
+    def cpu() -> float:
+        start = cpu_seconds()
+        read('dms', 'mappings.json', json.dumps({'rules': named}))
+        return cpu_seconds() - start
+
+    gc.collect()
+    assert min(cpu() for _ in range(3)) < 2
     reading = read('dms', 'mappings.json', json.dumps({'rules': named}))
-    assert time.process_time() - start < 2
     assert len(reading.feeds) == 3_000 and reading.feeds[0].target == ('s', 'x_t0')
     patterns = named[:3_000] + [
         rule(
@@ -2064,6 +2080,7 @@ def test_a_dlt_version_that_cannot_be_read(tmp_path: Path, monkeypatch: pytest.M
     ]
 
 
+@pytest.mark.timing
 def test_discovery_over_thousands_of_files_stays_cheap(tmp_path: Path) -> None:
     """Every Python, YAML and JSON file is read once and checked by name and substring; only
     the configuration files are parsed."""

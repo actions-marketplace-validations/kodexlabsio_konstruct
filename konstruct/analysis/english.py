@@ -33,7 +33,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
-from konstruct.analysis.explain import Explainer, joined_reading, split_condition
+from konstruct.analysis.explain import Explainer, before_steps, joined_reading, reading_words, split_condition
 from konstruct.core.graph import Graph, Node, split_reading
 from konstruct.core.sql import PARSE_ERRORS
 from konstruct.semantics.ontology import id_like
@@ -92,7 +92,6 @@ _ARITHMETIC: dict[type[exp.Expr], tuple[str, str | None]] = {
     exp.Add: ('plus', 'add'),
     exp.Sub: ('minus', 'add'),
     exp.Mul: ('times', 'times'),
-    exp.Mod: ('modulo', None),
     exp.DPipe: ('followed by', 'text'),
 }
 _AGGREGATES: dict[type[exp.Expr], str] = {
@@ -155,6 +154,27 @@ def _unit(node: exp.Expr | None) -> str | None:
     return name if name in UNITS else None
 
 
+def _held(to: exp.Expr) -> str | None:
+    """How a value cast to ``to`` is held, in words, when the cast says only that: as text of no
+    set length, as a number (a floating-point type), or as a decimal number and the places it
+    keeps; None for a type whose cast is worded as a conversion (a whole number, a date)."""
+    if not isinstance(to, exp.DataType):
+        return None
+    if to.is_type(*exp.DataType.TEXT_TYPES) and not to.is_type(exp.DType.CHAR, exp.DType.NCHAR):
+        return None if to.expressions else 'text'
+    if not to.is_type(*exp.DataType.REAL_TYPES) or to.is_type(exp.DType.MONEY, exp.DType.SMALLMONEY):
+        return None
+    if to.is_type(exp.DType.DOUBLE, exp.DType.FLOAT, exp.DType.UDOUBLE):
+        return 'a number'
+    scale = to.expressions[1].this if len(to.expressions) > 1 else None
+    if isinstance(scale, exp.Literal) and scale.is_int:
+        places = scale.name
+        if places == '0':
+            return 'a whole number'
+        return f'a number with {places} decimal place{"" if places == "1" else "s"}'
+    return 'a decimal number'
+
+
 def _extra(node: exp.Expr, allowed: tuple[str, ...]) -> bool:
     """Whether ``node`` sets an argument beyond ``allowed``, which its wording would leave out."""
     return any(value not in (None, False, []) for key, value in node.args.items() if key not in allowed)
@@ -198,7 +218,8 @@ class Wording:
         return Phrase(f'`{text}`')
 
     def sql(self, node: exp.Expr) -> str:
-        return node.sql(dialect=self.dialect)
+        # A comment in the SQL says nothing of what it computes.
+        return node.sql(dialect=self.dialect, comments=False)
 
     def listed(self, nodes: Iterable[exp.Expr]) -> str:
         """Several expressions in brackets, separated by commas: ``(a, b, c)``."""
@@ -242,16 +263,18 @@ class Wording:
         first = left.text if continues else self.term(left)
         return Phrase(f'{first} {word} {self.term(self.phrase(node.expression))}', ARITHMETIC, chain)
 
-    def _divide(self, node: exp.Div | exp.SafeDivide) -> Phrase | None:
-        if isinstance(node, exp.Div) and _extra(node, ('this', 'expression', 'typed', 'safe')):
+    def _divide(self, node: exp.Div | exp.SafeDivide | exp.Mod) -> Phrase | None:
+        if not isinstance(node, exp.SafeDivide) and _extra(node, ('this', 'expression', 'typed', 'safe')):
             return None
         divisor = self.term(self.phrase(node.expression))
-        text = f'{self.term(self.phrase(node.this))} divided by {divisor}'
+        word = 'modulo' if isinstance(node, exp.Mod) else 'divided by'
+        text = f'{self.term(self.phrase(node.this))} {word} {divisor}'
         notes = []
         if node.args.get('typed'):
             # The dialect divides whole numbers as whole numbers (Postgres, T-SQL): 7 / 2 is 3.
             notes.append('rounded towards zero when both are whole numbers')
         if isinstance(node, exp.SafeDivide) or node.args.get('safe'):
+            # The dialect gives no value for a zero divisor (MySQL, SQLite, Spark), for % as for /.
             notes.append(f'with {NO_VALUE} where {divisor} is 0')
         if notes:
             return Phrase(f'{text}, ' + ' and '.join(notes), CLAUSE)
@@ -487,6 +510,11 @@ class Wording:
             return None
         target = self.sql(node.to)
         value = self.term(self.phrase(node.this))
+        held = _held(node.to)
+        if held is not None and not isinstance(node, exp.TryCast) and not node.args.get('safe'):
+            # A cast to a number or to text (``budget::decimal``) says how the SQL holds the value,
+            # which a division of whole numbers can turn on, not a type for a reader to look up.
+            return Phrase(f'{value} as {held}', ARITHMETIC, 'postfix')
         if isinstance(node, exp.TryCast) or node.args.get('safe'):
             return Phrase(f'{value} converted to {target}, or {NO_VALUE} where it cannot be', CLAUSE)
         return Phrase(f'{value} converted to {target}', ARITHMETIC, 'postfix')
@@ -631,6 +659,7 @@ _HANDLERS: dict[type[exp.Expr], Callable[[Wording, Any], Phrase | None]] = {
     exp.Neg: Wording._negative,
     exp.Div: Wording._divide,
     exp.SafeDivide: Wording._divide,
+    exp.Mod: Wording._divide,
     exp.Is: Wording._is,
     exp.In: Wording._in,
     exp.Between: Wording._between,
@@ -668,45 +697,6 @@ _HANDLERS: dict[type[exp.Expr], Callable[[Wording, Any], Phrase | None]] = {
 def words(name: str) -> str:
     """A column name as words: ``customer_id`` is ``customer id``."""
     return ' '.join(name.replace('_', ' ').split()) or name
-
-
-_ORDINALS = ('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth')
-_READING = re.compile(r'(\d+)?((?:/\d+)*)(?:\((.+)\))?')
-
-
-def _ordinal(number: str) -> str:
-    value = int(number)
-    if 0 < value <= len(_ORDINALS):
-        return _ORDINALS[value - 1]
-    suffix = 'th' if 10 <= value % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(value % 10, 'th')
-    return f'{value}{suffix}'
-
-
-def reading_words(name: str) -> str:
-    """A relation's name as words, where it names one reading of a relation a query reads more
-    than once (see :func:`konstruct.core.graph.split_reading`): ``orders#2`` is ``the second
-    reading of orders``, ``orders#2/1`` the second reading through the first reference to the CTE
-    that reads it, ``orders#2/1/3`` through the first reference to one CTE and then the third to
-    another that reads that one, and ``orders#(base#1)`` orders as read through the first reading
-    of base."""
-    relation, reading = split_reading(name)
-    if not reading:
-        return relation
-    match = _READING.fullmatch(reading)
-    if match is None or not any(match.groups()):
-        return f'{relation} (reading {reading})'
-    number, path, through = match.groups()
-    text = f'the {_ordinal(number)} reading of {relation}' if number else relation
-    references = [_ordinal(r) for r in path.split('/') if r]
-    if len(references) == 1:
-        text += f', through the {references[0]} reference to its CTE'
-    elif references:
-        text += f', through the {references[0]} reference to one CTE' + ''.join(
-            f', then the {r} to another' for r in references[1:]
-        )
-    if through:
-        text += f', as read through {reading_words(through)}'
-    return text
 
 
 @dataclass
@@ -798,7 +788,6 @@ _JOINS = {
     'FULL OUTER JOIN ON': 'rows are joined where {c}, keeping every row of both sides, with no values '
     'from the other side where a row has no match',
 }
-_STEPS = {'WINDOW': 'the window functions', 'LIMIT': 'the limit'}
 
 
 class Condition:
@@ -900,8 +889,7 @@ def word_condition(condition: Condition, wording: Wording) -> str:
         wording.verbatim.append(condition.text)
         return f'`{condition.text}`'
     if condition.before:
-        steps = [_STEPS.get(s, s.lower()) for s in condition.before]
-        text += f' (before {" and ".join(steps)})'
+        text += f' ({before_steps(condition.before)})'
     return text
 
 
@@ -1151,7 +1139,233 @@ def _grain(graph: Graph, column: Node, terms: list[Term], ontology: Ontology | N
     for entity in ontology.entities:
         if label in entity.relations:
             key = next((k for k in entity.keys if k.startswith(f'{label}.')), entity.key)
-            evidence = next((e for e in entity.evidence if key in e), None)
+            # The key as a whole name: orders.order_id is not the key finance_orders.order_id names.
+            named = re.compile(rf'(?<![\w.]){re.escape(key)}(?![\w.])')
+            evidence = next((e for e in entity.evidence if named.search(e)), None)
             because = f', by the {evidence}' if evidence else ''
             return f'one row per {entity.name}: {key} is its key{because}'
     return None
+
+
+# A number's change, in the words of the people who read it
+
+
+_LAYERS = re.compile(r'^(?:raw|stg|staging|src|source|base|int|intermediate|fct|fact|dim|mart|tmp)_')
+"""The prefixes that name the layer a table is in rather than what it holds."""
+
+
+def business_name(table: str) -> str:
+    """A table as the people who use its numbers call it: its own name, without its database and
+    schema, the reading it was reached through, or the prefix of the layer that holds it
+    (``jaffle_shop.main."raw_orders#(stg_orders#1/1)"`` is ``orders``)."""
+    name = table.replace('"', '').replace('`', '').split('#(')[0].split('.')[-1].split('#')[0].lower()
+    return words(_LAYERS.sub('', name) or name)
+
+
+@dataclass
+class Filter:
+    """A filter on a number's rows as a business reader says it: whether it ``excludes`` or
+    ``includes`` the rows it names, which rows (``payments on orders``) and what they are (``whose
+    status is 'returned'``)."""
+
+    excludes: bool
+    rows: str
+    which: str
+
+
+class Plain:
+    """The change to a number's formula and rows in plain words: tables by their business names
+    (:func:`business_name`), columns by their words, and a filter as what it leaves out or keeps
+    (``no longer leaves out payments on orders whose status is 'returned' or 'return_pending'``).
+    ``measured`` are the tables the number's formula reads, whose rows a filter on another table
+    keeps or leaves out. What this grammar has no wording for is worded as
+    :func:`word_condition` words it."""
+
+    def __init__(self, dialect: str | None, measured: Iterable[str] = ()) -> None:
+        self.name = dialect
+        self.dialect = Dialect.get_or_raise(dialect)
+        self.measured = list(dict.fromkeys(business_name(t) for t in measured))
+        self.wording = Wording(dialect, lambda column: f'[{words(column.name)}]')
+
+    @staticmethod
+    def tables(sql: str, dialect: str | None) -> list[str]:
+        """The tables the columns of ``sql``, a formula, are qualified with."""
+        try:
+            tree = sqlglot.parse_one(sql, read=dialect)
+        except PARSE_ERRORS:
+            return []
+        return list(dict.fromkeys(c.table for c in tree.find_all(exp.Column) if c.table))
+
+    def sql(self, text: str) -> str:
+        """``text``, a formula or the expression of a condition, with each table by its business name."""
+        label, sep, rest = text.partition(': ') if _LABELLED.match(text) else ('', '', text)
+        try:
+            tree = sqlglot.parse_one(rest, read=self.dialect)
+        except PARSE_ERRORS:
+            return text
+        for column in tree.find_all(exp.Column):
+            if column.table:
+                column.set('catalog', None)
+                column.set('db', None)
+                column.set('table', exp.to_identifier(business_name(column.table).replace(' ', '_')))
+        printed = tree.sql(dialect=self.dialect, comments=False)
+        return f'{label}{sep}{printed}' if sep else printed
+
+    def formula(self, sql: str) -> str:
+        """``sql`` in words, or as its SQL in a code span where the words would nest past what a
+        reader follows (:func:`nesting`)."""
+        try:
+            tree = sqlglot.parse_one(sql, read=self.dialect)
+        except PARSE_ERRORS:
+            return f'`{sql}`'
+        said = self.wording.sentence(tree)
+        return f'`{self.wording.sql(tree)}`' if nesting(said) else said
+
+    def filter(self, text: str) -> Filter | None:
+        """``text``, a recorded condition, as a filter, or None for one that is not a filter of the
+        rows or has no wording here."""
+        condition = Condition(text, self.dialect)
+        if not condition.trees or not (
+            condition.clause in ('WHERE', 'HAVING', 'QUALIFY') or condition.clause.endswith(' JOIN WHERE')
+        ):
+            return None
+        tree = bare(condition.trees[0])
+        negated = False
+        if isinstance(tree, exp.Not):
+            negated, tree = True, bare(tree.this)
+        if isinstance(tree, exp.In) and tree.expressions and all(_value(e) for e in tree.expressions):
+            negated = negated != bool(tree.args.get('negate'))
+            column, values = tree.this, list(tree.expressions)
+        elif isinstance(tree, (exp.EQ, exp.NEQ)) and (_value(tree.expression) or _value(tree.this)):
+            column, value = (
+                (tree.this, tree.expression) if _value(tree.expression) else (tree.expression, tree.this)
+            )
+            negated = negated != isinstance(tree, exp.NEQ)
+            values = [value]
+        elif isinstance(tree, exp.Is) and is_null(tree.expression) and isinstance(tree.this, exp.Column):
+            return Filter(negated, self._rows(tree.this), f'with no {words(tree.this.name)}')
+        elif type(tree) in _COMPARISONS and not negated and isinstance(tree.this, exp.Column):
+            if not _value(tree.expression):
+                return None
+            word = _COMPARISONS[type(tree)]
+            return Filter(
+                False,
+                self._rows(tree.this),
+                f'whose {words(tree.this.name)} {word} {self.wording.sql(tree.expression)}',
+            )
+        else:
+            return None
+        if not isinstance(column, exp.Column) or any(is_null(v) for v in values):
+            return None
+        listed = [self.wording.sql(v) for v in values]
+        shown = listed[0] if len(listed) == 1 else f'{", ".join(listed[:-1])} or {listed[-1]}'
+        return Filter(negated, self._rows(column), f'whose {words(column.name)} is {shown}')
+
+    def _rows(self, column: exp.Column) -> str:
+        table = business_name(column.table) if column.table else 'rows'
+        others = [m for m in self.measured if m != table]
+        if self.measured and table not in self.measured and len(others) == 1:
+            return f'{others[0]} on {table}'
+        return table
+
+    def removed(self, text: str) -> str:
+        """A condition the change takes away, in plain words."""
+        return self._changed(text, 'no longer')
+
+    def added(self, text: str) -> str:
+        """A condition the change adds, in plain words."""
+        return self._changed(text, 'now')
+
+    def moved(self, text: str) -> str:
+        """A condition the change takes away from one model and applies in another, in plain words."""
+        found = self.filter(text)
+        if found is not None:
+            verb = 'leaves out' if found.excludes else 'keeps only'
+            return f'still {verb} {found.rows} {found.which}, now in another model'
+        return f'the same condition, now in another model: {word_condition(Condition(text, self.dialect), self.wording)}'
+
+    def _changed(self, text: str, when: str) -> str:
+        found = self.filter(text)
+        if found is not None:
+            return f'{when} {"leaves out" if found.excludes else "keeps only"} {found.rows} {found.which}'
+        condition = Condition(text, self.dialect)
+        tree = bare(condition.trees[0]) if condition.trees else None
+        if condition.clause.endswith('JOIN ON') and tree is not None:
+            pairs = list(tree.flatten()) if isinstance(tree, exp.And) else [tree]
+            if all(
+                isinstance(p, exp.EQ)
+                and isinstance(p.this, exp.Column)
+                and isinstance(p.expression, exp.Column)
+                for p in pairs
+            ):
+                first = pairs[0]
+                left, right = (
+                    business_name(c.table) if c.table else 'rows' for c in (first.this, first.expression)
+                )
+                by = ' and '.join(f'{words(p.this.name)} with {words(p.expression.name)}' for p in pairs)
+                return f'{when} matches {left} to {right} by {by}'
+        if condition.clause == 'GROUP BY' and len(condition.trees) == 1:
+            grouped = bare(condition.trees[0])
+            if isinstance(grouped, exp.Column):
+                return f'{when} gives one value for each {words(grouped.name)}'
+        return f'{when}: {word_condition(condition, self.wording)}'
+
+    def headline(self, removed: Iterable[str], added: Iterable[str]) -> str | None:
+        """What the first filter the change takes away or adds does to the number, as a title says it
+        (``now includes orders whose status is 'returned'``); None when no filter changes."""
+        removed, added = list(removed), list(added)
+        # A filter replaced by another on the same rows (``amount > 0`` by ``amount > 100``) is
+        # said as what it keeps now and what it kept.
+        for old in removed:
+            was = self.filter(old)
+            for new in added:
+                now = self.filter(new)
+                if (
+                    was is not None
+                    and now is not None
+                    and was.rows == now.rows
+                    and not was.excludes
+                    and not now.excludes
+                ):
+                    return f'now keeps only {now.rows} {now.which}, no longer those {was.which}'
+        for text, gone in [*((t, True) for t in removed), *((t, False) for t in added)]:
+            found = self.filter(text)
+            if found is None:
+                continue
+            if gone:
+                rows = found.rows.split(' on ')[-1]
+                return (
+                    f'now includes {rows} {found.which}'
+                    if found.excludes
+                    else f'now includes {rows} beyond those {found.which}'
+                )
+            return f'now {"leaves out" if found.excludes else "keeps only"} {found.rows} {found.which}'
+        return None
+
+
+FORMULA_DEPTH = 3
+"""The most brackets inside brackets the words of a formula hold, and the most branches of a set
+operation past two they name, before the formula is shown as its SQL, which then reads more
+plainly than the words."""
+
+
+def nesting(words: str) -> bool:
+    """Whether ``words`` nest more deeply than :data:`FORMULA_DEPTH`: in brackets, outside code
+    spans and quoted text, or in the branches of a set operation."""
+    depth = deepest = 0
+    quoted: str | None = None
+    for character in words:
+        if quoted is not None:
+            quoted = None if character == quoted else quoted
+        elif character in "`'":
+            quoted = character
+        elif character == '(':
+            depth += 1
+            deepest = max(deepest, depth)
+        elif character == ')':
+            depth -= 1
+    return deepest > FORMULA_DEPTH or words.count('or, in another branch,') > FORMULA_DEPTH - 1
+
+
+_LABELLED = re.compile(r'^[A-Z][A-Z ,]*: ')
+"""A recorded condition's label (``LEFT JOIN WHERE: ``)."""

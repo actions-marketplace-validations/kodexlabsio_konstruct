@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
@@ -119,18 +119,22 @@ class Effect:
     """Keys only before it."""
     sampled: bool = False
     """Whether a copy reached the row limit, so the result may be for a sample."""
+    example: dict[str, Any] | None = None
+    """One row the change moves: with a key, ``key`` (the key's values), the ``column`` compared
+    and its value ``before`` and ``after`` (None on the side the key is missing from); with none,
+    the ``row`` only one version returns and the ``side`` (``before`` or ``after``) it is on."""
     skipped: str | None = None
     """Why the effect could not be worked out, when it could not."""
 
     def to_dict(self) -> dict[str, Any]:
         return {**self.__dict__, 'columns': [c.to_dict() for c in self.columns]}
 
-    def summary(self) -> str:
+    def summary(self, data: str = "today's data") -> str:
         """The effect as one sentence, every number in it from the two runs. For a change to the
-        rows, only the columns that moved are named."""
+        rows, only the columns that moved are named. ``data`` says what the runs read."""
         if self.skipped:
-            return f"effect on today's data not worked out: {self.skipped}"
-        where = "on what may be a sample of today's data" if self.sampled else "on today's data"
+            return f'effect on {data} not worked out: {self.skipped}'
+        where = f'on what may be a sample of {data}' if self.sampled else f'on {data}'
         parts = []
         if self.rows_before != self.rows_after:
             parts.append(f'{_count(self.rows_before or 0, "row")} before and {self.rows_after} after')
@@ -195,9 +199,12 @@ def effects(
     *,
     max_rows: int = 1_000_000,
     ontology: Ontology | None = None,
+    between: tuple[str, str | None] | None = None,
 ) -> ReleaseNotes:
     """``notes`` with the effect of each formula and row change on today's data filled in. With
-    no such change, no engine is opened."""
+    no such change, no engine is opened. With ``between``, a base and a head commit (None for the
+    working tree), each change is run as its file is at the two, as a pull request changes it,
+    rather than either side of its own commit."""
     groups: dict[tuple[str, str, str], list[Change]] = {}
     for change in notes.changes:
         if change.kind in ('formula', 'rows'):
@@ -212,7 +219,7 @@ def effects(
         notes.warehouse = engine.label
         runner = _Runner(graph, root, top, prefix, engine, max_rows, ontology or derive(graph))
         for group in groups.values():
-            runner.run(group)
+            runner.run(group, between)
     finally:
         if engine is not None:
             engine.close()
@@ -245,15 +252,16 @@ class _Runner:
     def _path(self, path: str) -> str:
         return (self.prefix / path).as_posix() if str(self.prefix) != '.' else path
 
-    def run(self, changes: list[Change]) -> None:
+    def run(self, changes: list[Change], between: tuple[str, str | None] | None = None) -> None:
         first = changes[0]
         relation = self._relation(first)
+        before_ref, after_ref = between or (f'{first.commit.sha}^', first.commit.sha)
         try:
             if relation is None:
                 raise LookupError(f'{first.relation} is not in the graph now')
             texts = [
-                file_at(self.top, f'{first.commit.sha}^', self._path(first.previous_path or first.path)),
-                file_at(self.top, first.commit.sha, self._path(first.path)),
+                file_at(self.top, before_ref, self._path(first.previous_path or first.path)),
+                file_at(self.top, after_ref, self._path(first.path)),
             ]
             before, after, sampled = self._outputs(relation, texts)
         except Exception as error:  # a version that will not run is reported, not fatal
@@ -281,34 +289,7 @@ class _Runner:
         )
 
     def _query(self, relation: Node, text: str | None) -> tuple[str, str | None, str | None]:
-        """The query that builds ``relation`` in one version of its file, refused where templating
-        could not be rendered as it would be run: a guess at the SQL is not run."""
-        if text is None:
-            raise LookupError('the file does not exist on this side of the commit')
-        if relation.kind in ('model', 'snapshot') and 'dbt' in relation.origins:
-            renderer = self.context.renderers.get(relation.id)
-            if renderer is None and any(mark in text for mark in ('{%', '{#')):
-                raise LookupError('the model has Jinja that renders only with the dbt artefacts (target/)')
-            if renderer is not None:
-                try:
-                    renderer.render(text)
-                except Exception as error:
-                    raise LookupError(f'the model does not render as dbt would: {error}') from error
-            sql, catalog, schema = self.context.model_sql(relation, text)
-        else:
-            if not relation.relation:
-                raise LookupError(f'{self.graph.label(relation)} has no relation name')
-            if any(mark in text for mark in ('{%', '{#')):
-                raise LookupError('the SQL file has Jinja blocks, which are not rendered')
-            found = query_for(text, relation.relation, self.graph)
-            if found is None:
-                raise LookupError(f'no query that builds {self.graph.label(relation)} in this version')
-            sql, (catalog, schema) = found, defaults(self.graph)
-        if PLACEHOLDER in sql:
-            raise LookupError(
-                f'the SQL is templated where it shows {PLACEHOLDER!r}, which only its own runner fills in'
-            )
-        return sql, catalog, schema
+        return definition_query(self.context, relation, text)
 
     def _outputs(self, relation: Node, texts: Sequence[str | None]) -> tuple[Output, Output, bool]:
         engine = self.engine
@@ -331,6 +312,60 @@ class _Runner:
             query, _ = rewrite(sql, mapping, catalog, schema, dialect, write)
             outputs.append(engine.run(query))
         return outputs[0], outputs[1], sampled
+
+
+def definition_query(
+    context: Context, relation: Node, text: str | None
+) -> tuple[str, str | None, str | None]:
+    """The query that builds ``relation`` in one version of its file, refused where templating
+    could not be rendered as it would be run: a guess at the SQL is not run."""
+    graph = context.graph
+    if text is None:
+        raise LookupError('the file does not exist on this side of the commit')
+    if relation.kind in ('model', 'snapshot') and 'dbt' in relation.origins:
+        renderer = context.renderers.get(relation.id)
+        if renderer is None and any(mark in text for mark in ('{%', '{#')):
+            raise LookupError('the model has Jinja that renders only with the dbt artefacts (target/)')
+        if renderer is not None:
+            try:
+                renderer.render(text)
+            except Exception as error:
+                raise LookupError(f'the model does not render as dbt would: {error}') from error
+        sql, catalog, schema = context.model_sql(relation, text)
+    else:
+        if not relation.relation:
+            raise LookupError(f'{graph.label(relation)} has no relation name')
+        if any(mark in text for mark in ('{%', '{#')):
+            raise LookupError('the SQL file has Jinja blocks, which are not rendered')
+        found = query_for(text, relation.relation, graph)
+        if found is None:
+            raise LookupError(f'no query that builds {graph.label(relation)} in this version')
+        sql, (catalog, schema) = found, defaults(graph)
+    if PLACEHOLDER in sql:
+        raise LookupError(
+            f'the SQL is templated where it shows {PLACEHOLDER!r}, which only its own runner fills in'
+        )
+    return sql, catalog, schema
+
+
+def definition_at(graph: Graph, root: Path, relation: Node, ref: str) -> str:
+    """The query that builds ``relation`` as its file is at the commit ``ref``, by the same rules
+    :func:`effects` runs a change's two versions.
+
+    Raises:
+        LookupError: The file does not exist there, or its SQL cannot be rendered as it would run."""
+    from konstruct.analysis.verify import defining_sql_file
+
+    top = Path(run_git(root, 'rev-parse', '--show-toplevel').strip())
+    prefix = Path(root).resolve().relative_to(top.resolve())
+    file = Path(relation.path) if relation.path else None
+    if file is None or file.suffix != '.sql':
+        found = defining_sql_file(graph, relation, root)
+        file = found.relative_to(root) if found is not None else None
+    if file is None:
+        raise LookupError(f'no file builds {graph.label(relation)}')
+    path = (prefix / file).as_posix() if str(prefix) != '.' else file.as_posix()
+    return definition_query(Context(graph, root), relation, file_at(top, ref, path))[0]
 
 
 def _numeric(values: list[Any]) -> float | None:
@@ -369,6 +404,10 @@ def compare(change: Change, before: Output, after: Output, key: list[str], sampl
             new_rows = Counter(tuple(_value(r[after[0].index(n)]) for n in names) for r in after[1])
             effect.only_before = sum((old_rows - new_rows).values())
             effect.only_after = sum((new_rows - old_rows).values())
+    if by_key is not None:
+        effect.example = _keyed_example(key, names, before, after, by_key)
+    else:
+        effect.example = _unkeyed_example(before, after)
     for name in names:
         column = ColumnEffect(name)
         effect.columns.append(column)
@@ -390,6 +429,92 @@ def compare(change: Change, before: Output, after: Output, key: list[str], sampl
     return effect
 
 
+def _keyed_example(
+    key: list[str],
+    names: list[str],
+    before: Output,
+    after: Output,
+    by_key: tuple[dict[tuple[Any, ...], tuple[Any, ...]], dict[tuple[Any, ...], tuple[Any, ...]]],
+) -> dict[str, Any] | None:
+    """The first row, in the order of its key, whose value of one of ``names`` differs between the
+    versions, or failing that whose key only one version has."""
+    old_rows, new_rows = by_key
+    compared = [n for n in names if n in before[0] and n in after[0]]
+
+    def ordered(keys: Iterable[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+        return sorted(keys, key=lambda k: tuple(_order(v) for v in k))
+
+    def shown(found: tuple[Any, ...]) -> dict[str, Any]:
+        return {k: _plain(v) for k, v in zip(key, found, strict=True)}
+
+    for found in ordered(old_rows.keys() & new_rows.keys()):
+        for name in compared:
+            was, now = old_rows[found][before[0].index(name)], new_rows[found][after[0].index(name)]
+            if not _same(was, now):
+                return {'key': shown(found), 'column': name, 'before': _plain(was), 'after': _plain(now)}
+    column = compared[0] if compared else None
+    for found in ordered(new_rows.keys() - old_rows.keys()):
+        now = new_rows[found][after[0].index(column)] if column else None
+        return {'key': shown(found), 'column': column, 'before': None, 'after': _plain(now)}
+    for found in ordered(old_rows.keys() - new_rows.keys()):
+        was = old_rows[found][before[0].index(column)] if column else None
+        return {'key': shown(found), 'column': column, 'before': _plain(was), 'after': None}
+    return None
+
+
+def _order(value: Any) -> tuple[int, Any]:
+    """A sort key that puts numbers in their order, before every other value in that of its text."""
+    found = _value(value)
+    if (
+        isinstance(found, tuple)
+        and len(found) == 2
+        and found[0] == 'number'
+        and isinstance(found[1], Fraction)
+    ):
+        return (0, found[1])
+    return (1, repr(found))
+
+
+def _unkeyed_example(before: Output, after: Output) -> dict[str, Any] | None:
+    """A row, over the columns both versions return, that only one of them gives: the first in
+    sorted order of those only after the change, else of those only before it."""
+    shared = [n for n in after[0] if n in before[0]]
+    if not shared:
+        return None
+
+    def rows(output: Output) -> Counter[tuple[Any, ...]]:
+        return Counter(tuple(_value(r[output[0].index(n)]) for n in shared) for r in output[1])
+
+    def first(output: Output, extra: Counter[tuple[Any, ...]]) -> dict[str, Any] | None:
+        for row in sorted(output[1], key=lambda r: tuple(_order(r[output[0].index(n)]) for n in shared)):
+            if tuple(_value(row[output[0].index(n)]) for n in shared) in extra:
+                return {n: _plain(row[output[0].index(n)]) for n in shared}
+        return None
+
+    old, new = rows(before), rows(after)
+    for side, output, extra in (('after', after, new - old), ('before', before, old - new)):
+        found = first(output, extra)
+        if found is not None:
+            return {'row': found, 'side': side}
+    return None
+
+
+def _plain(value: Any) -> Any:
+    """``value`` as JSON can hold it, for an example row: a decimal as a number, a date or time in
+    ISO 8601, a list item by item, and anything else that is not text, a number, a boolean or
+    null as its text."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    isoformat = getattr(value, 'isoformat', None)
+    return isoformat() if callable(isoformat) else str(value)
+
+
 def _value(value: Any) -> Any:
     """``value`` as a key equal for the values that are the same, by which both comparisons count
     a value as changed: 1, 1.0 and Decimal('1.00') are one number, a boolean is not a number (so
@@ -401,7 +526,9 @@ def _value(value: Any) -> Any:
         if value != value:
             return ('number', 'NaN')
         try:
-            return ('number', Fraction(value))
+            # A double by the shortest decimal that reads back as it, so 44.1 as a DOUBLE and
+            # 44.10 as a DECIMAL are one number, as they print.
+            return ('number', Fraction(repr(value)) if isinstance(value, float) else Fraction(value))
         except (OverflowError, ValueError):  # an infinity, which no fraction holds
             return ('number', 'infinity', value > 0)
     if isinstance(value, (list, tuple)):
@@ -418,5 +545,16 @@ def _value(value: Any) -> Any:
 def _same(a: Any, b: Any) -> bool:
     """Whether ``a`` and ``b`` are the same value, by the one rule both the comparison by key and
     the comparison without one use (:func:`_value`): a number is not a boolean, so ``1`` and
-    ``TRUE`` differ, and NaN equals NaN."""
-    return bool(_value(a) == _value(b))
+    ``TRUE`` differ, and NaN equals NaN; a double is the same number as a value within the
+    rounding of its last digits."""
+    found, other = _value(a), _value(b)
+    if found == other:
+        return True
+    # Arithmetic in doubles rounds in the last place (0.1 + 0.2 is 0.30000000000000004): a double
+    # that differs from the other value by no more than that is the same number.
+    if isinstance(a, float) or isinstance(b, float):
+        numbers = (found, other)
+        if all(isinstance(n, tuple) and len(n) == 2 and isinstance(n[1], Fraction) for n in numbers):
+            x, y = found[1], other[1]
+            return bool(abs(x - y) <= Fraction(1, 10**12) * max(abs(x), abs(y), 1))
+    return False

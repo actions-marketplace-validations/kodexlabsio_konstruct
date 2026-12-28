@@ -31,6 +31,8 @@ from konstruct.core.graph import Graph, Node
 from konstruct.engine.config import ConfigError
 from konstruct.interfaces.cli import main
 
+from .conftest import cpu_seconds
+
 SQL = """\
 create table crm.contacts as select p.id, p.email, upper(p.email) as shout, concat(p.first, ' ', p.last) as full_name from raw.people p;
 create table mart.hashed as select p.id, md5(p.email) as email_hash, sha256(p.email) as sha, hash(p.email) as h, md5(lower(trim(p.email))) as normal_hash, md5(p.email) || p.email as leaky from raw.people p;
@@ -1029,7 +1031,7 @@ def test_a_mark_the_change_makes_disappear_fails_the_gate(
 
 def test_a_base_that_cannot_be_built_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = _vanishing(tmp_path, HIDE)
-    monkeypatch.setattr(analysis, 'base_graph', lambda root, ref, cache: None)
+    monkeypatch.setattr(analysis, 'base_graph', lambda root, ref, cache, vars=None, head=None: None)
     assert [
         (f.rule, f.message) for f in project.gate(base='main', run_dbt=False, warehouses=False).findings
     ] == [
@@ -1077,7 +1079,7 @@ def test_a_term_the_base_does_not_have_fails_closed(tmp_path: Path, monkeypatch:
     """A term the change leaves alone is on the base: when the graph of the base lacks it, the
     base was not read in full, and the term's unbound column is a finding."""
     project = _vanishing(tmp_path, HIDE)
-    monkeypatch.setattr(analysis, 'base_graph', lambda root, ref, cache: Graph())
+    monkeypatch.setattr(analysis, 'base_graph', lambda root, ref, cache, vars=None, head=None: Graph())
     assert [
         (f.rule, f.message) for f in project.gate(base='main', run_dbt=False, warehouses=False).findings
     ] == [
@@ -1433,8 +1435,6 @@ def test_the_commands(shop: Project, capsys: pytest.CaptureFixture[str]) -> None
 
 def test_scale(tmp_path: Path) -> None:
     """Sensitivity and the erasure map on a generated project of 2,000 models."""
-    import time
-
     from tests.test_scale import make_project
 
     make_project(tmp_path, 2000)
@@ -1447,9 +1447,9 @@ def test_scale(tmp_path: Path) -> None:
         if c.kind == 'column' and c.parent and graph.nodes[c.parent].kind in ('source', 'seed', 'table')
     )
     column.attrs['warehouse_tags'] = {'PII': ''}
-    started = time.perf_counter()
+    started = cpu_seconds()
     result = sensitivity(graph)
-    elapsed = time.perf_counter() - started
+    elapsed = cpu_seconds() - started
     assert result.columns and elapsed < 10
 
 

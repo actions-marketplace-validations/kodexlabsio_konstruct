@@ -20,6 +20,7 @@ from sqlglot.tokens import Tokenizer
 from konstruct import Project
 from konstruct.analysis.lock import (
     CANONICAL,
+    CANONICAL_FORM,
     FILE_NAME,
     LockCheck,
     LockError,
@@ -1313,6 +1314,22 @@ def test_a_new_canonical_form_fails_once(repositories: tuple[Path, Path]) -> Non
     assert check(graph, marketing, history=False).passed
 
 
+def test_a_new_canonical_form_folds_the_sources_it_names(repositories: tuple[Path, Path]) -> None:
+    """A form that names a relation differently names the formula's sources differently too
+    (``ds6-module-2`` was printed bare and composed to no source at all): that is the form's
+    change, re-locked once after review, not the producer's, pin by pin."""
+    _, marketing = repositories
+    graph = build(marketing)
+    lock(graph, marketing)
+    text = (marketing / FILE_NAME).read_text()
+    old = re.sub(r'sources = \[[^\]]*\]', 'sources = []', text.replace(CANONICAL, 'konstruct-0/sqlglot-1.0'))
+    assert old != text.replace(CANONICAL, 'konstruct-0/sqlglot-1.0')
+    (marketing / FILE_NAME).write_text(old)
+    result = check(graph, marketing, history=False)
+    assert result.changes == [] and result.relock == 2 and not result.passed
+    assert 're-lock after review' in result.summary()
+
+
 def test_a_new_canonical_form_folds_only_what_it_prints(repositories: tuple[Path, Path]) -> None:
     """Only a formula or a condition can read differently in another canonical form: a removed
     column, a new type and a changed definition fail as they would in the same form."""
@@ -1564,12 +1581,13 @@ def test_rows_from_a_table_function_or_values_are_pinned(
     tmp_path: Path, ltv: str, changed: tuple[str, str]
 ) -> None:
     """Rows a model makes itself, which no source column describes, are pinned by the SQL that
-    makes them."""
+    makes them, and a condition on a table function's column names the call it reads."""
     sql = f'create table main.ltv as {ltv}'
     result, same = _changes(tmp_path, {'ltv.sql': sql}, {'ltv.sql': sql.replace(*changed)}, 'ltv.amount')
     assert not same
     [change] = result.changes
-    assert change.reasons == ['conditions'] and change.conditions_added[0].startswith('ROWS FROM: ')
+    assert change.reasons == ['conditions']
+    assert any(c.startswith('ROWS FROM: ') for c in change.conditions_added)
 
 
 def test_a_measure_formula_is_part_of_a_terms_meaning() -> None:
@@ -1773,6 +1791,39 @@ def test_the_gate_names_the_consumer_whose_pin_a_change_alters(tmp_path: Path) -
     assert broken.message.startswith('the lockfile of dash cannot be checked: ')
 
 
+def test_the_gate_names_a_pin_a_change_alters_under_another_canonical_form(tmp_path: Path) -> None:
+    """A consumer's lockfile written in another canonical form reads every changed pin as maybe
+    the form's: a change that alters a pinned column still fails the gate, saying so, rather than
+    passing because its difference is set aside."""
+    finance, dash = tmp_path / 'finance', tmp_path / 'dash'
+    finance.mkdir()
+    dash.mkdir()
+    (finance / 'ltv.sql').write_text(LTV)
+    (finance / 'konstruct.toml').write_text('dialect = "duckdb"\nrepositories = ["../dash"]\n')
+    (finance / '.gitignore').write_text('konstruct-out/\n')
+    (dash / 'report.sql').write_text(REPORT)
+    (dash / 'konstruct.toml').write_text('dialect = "duckdb"\nrepositories = ["../finance"]\n')
+    git(finance, 'init', '-q', '-b', 'main')
+    commit(finance, 'Add lifetime value', 'Ada')
+    lock(build(dash), dash)
+    text = (dash / FILE_NAME).read_text()
+    (dash / FILE_NAME).write_text(text.replace(CANONICAL, 'konstruct-0/sqlglot-1.0'))
+    producer = Project(finance)
+    (finance / 'ltv.sql').write_text(LTV.replace('sum(amount)', 'sum(amount) * 2'))
+    producer.build(warehouses=False, run_dbt=False)
+    [finding] = [
+        f for f in producer.gate(base='HEAD', update=False).findings if f.rule == 'consumer-pin-changed'
+    ]
+    assert finding.message == (
+        'dash pins main.ltv.total in its konstruct.lock, and the change alters it; the lockfile was written '
+        'with canonical form konstruct-0/sqlglot-1.0, which this Konstruct does not write, so how the pin '
+        'changed cannot be told apart from the change of form'
+    )
+    # Where to look, as every other consumer-pin-changed finding says: the file that builds the pin.
+    assert finding.path == 'ltv.sql'
+    assert finding.fix.endswith('who re-lock after review with `konstruct lock --update`.')
+
+
 def test_the_consumer_check_reads_no_lockfile_when_the_change_alters_no_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1842,6 +1893,91 @@ def test_a_condition_the_canonical_form_adds_fails_once_and_changes_nothing(
     result = check(graph, marketing, history=False)
     assert result.changes == [] and result.relock == 2
     assert 'written with canonical form konstruct-2/sqlglot-30.30' in result.summary()
+    assert lock(graph, marketing, update=True).lockfile.canonical == CANONICAL
+    assert check(graph, marketing, history=False).passed
+
+
+RIGHT_JOINED = """create table main.ltv as
+with paid as (select * from raw.orders where status <> 'returned')
+select c.customer_id, sum(p.amount) as total from paid p right join raw.customers c
+on p.customer_id = c.customer_id group by c.customer_id
+"""
+
+
+def test_a_right_join_whose_on_the_canonical_form_folds_a_filter_into_fails_once_and_changes_nothing(
+    repositories: tuple[Path, Path],
+) -> None:
+    """Canonical form 8 folds the WHERE of a CTE read FROM before a first RIGHT JOIN into the
+    join's ON, as it did for a LEFT JOIN's: a pin locked in form 7, which printed it as a WHERE of
+    its own, reads differently only in how it is printed, so the check asks once for a re-lock and
+    reports no change to it, nor a commit that changed it."""
+    finance, marketing = repositories
+    (finance / 'ltv.sql').write_text(RIGHT_JOINED)
+    graph = build(marketing)
+    lock(graph, marketing)
+    text = (marketing / FILE_NAME).read_text()
+    on = '  "LEFT JOIN ON: raw.customers.customer_id = raw.orders.customer_id'
+    filtered = "raw.orders.status <> 'returned'"
+    assert f'{on} AND {filtered}",\n' in text
+    form_seven = text.replace(f'{on} AND {filtered}",\n', f'{on}",\n  "LEFT JOIN WHERE: {filtered}",\n')
+    # Had the form stayed the same, the pin locked with the filter apart would read as changed.
+    (marketing / FILE_NAME).write_text(form_seven)
+    same_form = check(graph, marketing, history=False)
+    assert [(c.column, c.reasons) for c in same_form.changes] == [
+        ('main.ltv.customer_id', ['conditions']),
+        ('main.ltv.total', ['conditions']),
+    ]
+    seven = CANONICAL.replace(f'konstruct-{CANONICAL_FORM}/', 'konstruct-7/')
+    assert seven != CANONICAL
+    (marketing / FILE_NAME).write_text(form_seven.replace(CANONICAL, seven))
+    result = check(graph, marketing, history=False)
+    assert result.changes == [] and result.relock == 2 and not result.passed
+    assert f'written with canonical form {seven}' in result.summary()
+    assert lock(graph, marketing, update=True).lockfile.canonical == CANONICAL
+    assert check(graph, marketing, history=False).passed
+
+
+RAW_TABLES = """create table raw.customers as select customer_id, region from src.customers;
+create table raw.orders as select customer_id, amount from src.orders;
+create table raw.payments as select customer_id, amount from src.payments;
+"""
+USING_AFTER_A_COMMA = """create table main.ltv as
+select o.customer_id, sum(p.amount) as total from raw.customers c, raw.orders o
+join raw.payments p using (customer_id) where c.region = 'north' group by o.customer_id
+"""
+
+
+def test_a_join_using_after_a_comma_the_canonical_form_compares_otherwise_fails_once_and_changes_nothing(
+    repositories: tuple[Path, Path],
+) -> None:
+    """Canonical form 9 compares the columns of a USING after a comma with the relation after the
+    comma, which a JOIN binds to first: a pin locked in form 8, which compared the first relation
+    of the FROM, reads differently only in how it is printed, so the check asks once for a re-lock
+    and reports no change to it."""
+    finance, marketing = repositories
+    # Applied before ltv.sql, which the build reads after, so that the columns are known.
+    (finance / 'base.sql').write_text(RAW_TABLES)
+    (finance / 'ltv.sql').write_text(USING_AFTER_A_COMMA)
+    graph = build(marketing)
+    lock(graph, marketing)
+    text = (marketing / FILE_NAME).read_text()
+    now = '"JOIN ON: src.orders.customer_id = src.payments.customer_id"'
+    assert now in text
+    form_eight = text.replace(now, now.replace('src.orders.', 'src.customers.'))
+    # Had the form stayed the same, the pin locked with the first relation compared would read as
+    # changed.
+    (marketing / FILE_NAME).write_text(form_eight)
+    same_form = check(graph, marketing, history=False)
+    assert [(c.column, c.reasons) for c in same_form.changes] == [
+        ('main.ltv.customer_id', ['conditions']),
+        ('main.ltv.total', ['conditions']),
+    ]
+    eight = CANONICAL.replace(f'konstruct-{CANONICAL_FORM}/', 'konstruct-8/')
+    assert eight != CANONICAL
+    (marketing / FILE_NAME).write_text(form_eight.replace(CANONICAL, eight))
+    result = check(graph, marketing, history=False)
+    assert result.changes == [] and result.relock == 2 and not result.passed
+    assert f'written with canonical form {eight}' in result.summary()
     assert lock(graph, marketing, update=True).lockfile.canonical == CANONICAL
     assert check(graph, marketing, history=False).passed
 

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from konstruct.core.graph import Graph, Node
     from konstruct.interfaces.project import Project
 
-API_VERSION: tuple[int, int] = (1, 2)
+API_VERSION: tuple[int, int] = (1, 3)
 """The version of the plugin API this release of Konstruct runs, as ``(major, minor)``. The minor
 grows when the API gains something a plugin may use; the major only when a type or protocol
 here changes incompatibly. Konstruct runs a plugin that targets the same major and a minor no
@@ -69,18 +69,24 @@ def shown(version: ApiVersion) -> str:
 # a name assigned it, or from ``dict(...)``, ``{**...}``, ``getattr`` or ``... or {}`` of it.
 _KONSTRUCT_ATTRS = frozenset(
     {
-        'aggregates_rows', 'also_via', 'approved', 'bash_command', 'broader', 'checksum', 'column', 'columns', 'columns_guessed', 'command',
-        'conditions', 'connection', 'currency', 'dag', 'dbt_name', 'declared_loader', 'definition', 'documented_only', 'error_if',
-        'entities', 'exceptions', 'expression', 'fields', 'filters', 'formula', 'formula_dialect', 'fqn', 'grain',
-        'identifier_fields', 'in_warehouse', 'incremental_strategy', 'inferred', 'iri', 'kind', 'label',
-        'line', 'lineage', 'loaded', 'loaded_by', 'loader', 'loader_role', 'masking_policy', 'materialized', 'materialized_view', 'maturity', 'measure_filters', 'measures', 'model',
-        'nested', 'nullable', 'operator', 'orchestrator', 'ossie_authored', 'ossie_columns',
-        'ossie_dataset', 'ossie_expression', 'ossie_key', 'ossie_metric', 'ossie_reads',
-        'outside_warehouse', 'owner', 'package', 'partitioned_by', 'parts', 'pipeline', 'primary_key',
-        'primary_key_enforced', 'read_before', 'registry', 'related', 'repository', 'role', 'row_conditions', 'row_reading',
-        'same_relation', 'schedule', 'sensitivity', 'sensors', 'severity', 'source_name', 'sql_path',
-        'star_reads', 'status', 'synonyms', 'table_type', 'tags', 'test', 'transform', 'type', 'unique_key',
-        'unit', 'url', 'usage', 'verified', 'via', 'view_sql', 'warehouse_tags', 'where',
+        'aggregates_rows', 'also_via', 'approved', 'bash_command', 'broader', 'categories', 'checksum',
+        'column', 'column_types', 'columns', 'columns_from', 'columns_guessed', 'command', 'composed_from',
+        'conditions', 'connection', 'contract_enforced', 'currency', 'dag', 'dbt_metric', 'dbt_name',
+        'dbt_project', 'declared_in', 'declared_loader', 'definition', 'delimiter', 'dialect',
+        'documented_only', 'entities', 'error_if', 'exceptions', 'expression', 'fail_calc', 'fields',
+        'filters', 'foreign_keys', 'foreign_table', 'format', 'formula', 'formula_dialect', 'fqn', 'grain',
+        'hooks', 'identifier_fields', 'in_warehouse', 'incremental_strategy', 'inferred', 'iri', 'joins',
+        'keyed_joins', 'kind', 'label', 'lacking_columns', 'limit', 'line', 'lineage', 'lineage_warning', 'listing', 'quote_columns',
+        'loaded', 'loaded_by', 'loader', 'loader_role', 'makes_rows', 'masking_policy', 'materialized',
+        'materialized_view', 'maturity', 'measure_filters', 'measures', 'metric_expression', 'metric_rows',
+        'model', 'namespace', 'nested', 'nullable', 'operator', 'orchestrator', 'ossie_authored',
+        'ossie_columns', 'ossie_dataset', 'ossie_expression', 'ossie_key', 'ossie_metric', 'ossie_reads',
+        'outside_warehouse', 'owner', 'package', 'partial_lineage', 'partitioned_by', 'parts', 'paths',
+        'pipeline', 'primary_key', 'primary_key_enforced', 'read_before', 'registry', 'related', 'repository',
+        'role', 'row_conditions', 'row_reading', 'same_relation', 'schedule', 'semantic_key', 'sensitivity',
+        'sensors', 'severity', 'shaped_by', 'source_name', 'sql_path', 'star_reads', 'status', 'synonyms',
+        'table_type', 'tags', 'test', 'test_macro', 'transform', 'type', 'unique_key', 'unit',
+        'unread_filters', 'url', 'usage', 'verified', 'via', 'view_sql', 'warehouse_tags', 'where',
     }
 )  # fmt: skip
 
@@ -495,7 +501,7 @@ def _names_relation(key: str) -> bool:
 
 def _attrs_problems(where: str, attrs: Any, reserved: frozenset[str]) -> list[str]:
     """What is wrong with a node's or edge's attributes before they are encoded: their shape, the
-    names Konstruct reserves, and what JSON cannot hold that orjson would write anyway."""
+    names Konstruct reserves, and what JSON cannot hold that the encoder would write anyway."""
     if not isinstance(attrs, dict) or not all(_text(k) for k in attrs):
         return [f'{where}: attrs must be a dict with string keys']
     taken = sorted(reserved & set(attrs))
@@ -601,7 +607,11 @@ class InputPlugin(Protocol):
     patterns: Sequence[str]
     """File-name patterns to discover, such as ``*.pipeline.yml``; ``[<name>] paths`` in
     ``konstruct.toml`` replaces discovery. With no patterns, :meth:`read` is called once with no
-    files (an input that reads from elsewhere)."""
+    files (an input that reads from elsewhere). An input may also define ``sniff(head: bytes) ->
+    bool``, given the first 4 KiB of each file its patterns found: a file it returns false for is
+    neither read nor watched, which an input with a common pattern (``*.xml``) uses to leave the
+    other files of a repository alone. An input may also set ``max_bytes``: a file larger than that
+    is not read into memory, with a warning."""
 
     def read(self, files: Sequence[InputFile], context: InputContext) -> Fragment:
         """What the files hold, as a fragment of the graph."""
@@ -690,6 +700,13 @@ class CheckContext:
     """The data laws as recorded before the change: the ``laws.json`` that ``konstruct verify
     --laws`` writes, as committed at the base, or, with no git base to read, as it is in the
     output directory; None when there is none. Since plugin API 1.2."""
+    root: Path | None = None
+    """The project's root, to read the files a check holds to the code at the head. Since plugin
+    API 1.3."""
+    conform: dict[str, Any] | None = None
+    """The ``conform.json`` that ``konstruct conform`` writes, as committed at the base, or, with no
+    git base to read, as it is in the output directory; None when there is none. Since plugin
+    API 1.3."""
 
 
 class CheckPlugin(Protocol):

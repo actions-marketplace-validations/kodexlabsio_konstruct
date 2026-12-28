@@ -18,6 +18,8 @@ import yaml
 from konstruct import _core
 from konstruct.core import yamlio
 
+from .conftest import cpu_seconds
+
 
 def failure(text: str | bytes, **options: Any) -> tuple[str, str | None, str]:
     with pytest.raises(_core.YamlFailure) as raised:
@@ -124,16 +126,6 @@ def test_text_with_a_surrogate_is_refused_where_it_is() -> None:
     assert mark == (8, 1, 3)
 
 
-def seconds(text: str, **options: Any) -> float:
-    best = float('inf')
-    for _ in range(3):
-        began = time.perf_counter()
-        with contextlib.suppress(_core.YamlFailure):
-            _core.yaml_load(text, **options)
-        best = min(best, time.perf_counter() - began)
-    return best
-
-
 def sized(make: Callable[[int], str], megabytes: int) -> str:
     """``make`` of a size that gives about ``megabytes`` MB."""
     probe = make(1000)
@@ -141,7 +133,7 @@ def sized(make: Callable[[int], str], megabytes: int) -> str:
 
 
 # Text that makes a reader slow when some step of it looks again at what it has read: each is read
-# at 1 MB and at 4 MB, and four times the text must not take much more than four times as long.
+# at a size that takes 20 ms and at four times it, which must not take much more than four times as long.
 GROWING: dict[str, Callable[[int], str]] = {
     'plain': lambda n: 'a: ' + 'word ' * (n // 5) + '\n',
     'flow': lambda n: '[' + ', '.join(['x'] * (n // 3)) + ']',
@@ -168,25 +160,34 @@ GROWING: dict[str, Callable[[int], str]] = {
 }
 
 
+@pytest.mark.timing
 @pytest.mark.parametrize('name', GROWING)
 @pytest.mark.parametrize('lines', [False, True])
-def test_four_times_the_text_takes_about_four_times_as_long(name: str, lines: bool) -> None:
+def test_sixteen_times_the_text_takes_about_sixteen_times_as_long(name: str, lines: bool) -> None:
     make = GROWING[name]
     read = _core.yaml_load_all if name == 'documents' else _core.yaml_load
-    small, large = sized(make, 1), sized(make, 4)
 
-    def best(text: str) -> float:
-        times = []
-        for _ in range(5):
-            began = time.perf_counter()
-            with contextlib.suppress(_core.YamlFailure):
-                read(text, lines=lines)
-            times.append(time.perf_counter() - began)
-        return min(times)
+    # The time this process spent reading, not the wall clock, so that a busy machine (the other
+    # test workers) does not count against the reader.
+    def once(text: str) -> float:
+        began = time.process_time()
+        with contextlib.suppress(_core.YamlFailure):
+            read(text, lines=lines)
+        return time.process_time() - began
 
-    first, second = best(small), best(large)
-    # Linear is 4; quadratic is 16. The floor keeps a fast reading from being all noise.
-    assert second < 10 * max(first, 0.005), (name, first, second)
+    # The smallest text is made large enough to take 20 ms, so that its reading is a measurement
+    # rather than noise, whatever the case and the machine; and the sizes are read in turn, so
+    # that all see the same machine.
+    megabytes = 1
+    while megabytes < 8 and min(once(sized(make, megabytes)) for _ in range(3)) < 0.02:
+        megabytes *= 2
+    small, large = sized(make, megabytes), sized(make, 16 * megabytes)
+    readings = [(once(small), once(large)) for _ in range(3)]
+    first, third = min(r[0] for r in readings), min(r[1] for r in readings)
+    assert first >= 0.005, (name, megabytes, first)
+    # Across sixteen times the text, linear is 16 and quadratic 256: the bound sits between them,
+    # far enough from both that a busy runner's noise moves neither across it.
+    assert third < 64 * first, (name, megabytes, first, third)
 
 
 def test_a_merge_chain_is_flattened_once_for_every_mapping_that_merges_it() -> None:
@@ -194,9 +195,9 @@ def test_a_merge_chain_is_flattened_once_for_every_mapping_that_merges_it() -> N
         f'm{n}: &m{n} {{<<: *m{n - 1}, k{n}: {n}}}\n' for n in range(1, 200)
     )
     siblings = ''.join(f's{n}: {{<<: *m199, own: {n}}}\n' for n in range(1_000))
-    began = time.perf_counter()
+    began = cpu_seconds()
     value = _core.yaml_load(chain + siblings)
-    assert time.perf_counter() - began < 1
+    assert cpu_seconds() - began < 1
     assert len(value['s999']) == 201
     assert list(value['m3']) == ['k0', 'k1', 'k2', 'k3']
 
@@ -275,9 +276,16 @@ def test_the_non_specific_tag_gives_a_quoted_yaml_indicator_no_value() -> None:
     assert yamlio.load('a: ! "**"') == {'a': '**'}
 
 
-def test_a_float_in_base_60_names_its_first_bad_part() -> None:
-    with pytest.raises(yaml.constructor.ConstructorError, match="could not convert string to float: 'x'"):
-        yamlio.load('a: !!float 1:x:y')
+def test_a_value_its_tag_cannot_make_is_refused_without_its_text() -> None:
+    """Python's int() and float() repeat the text they refuse, which a problem never quotes."""
+    for text in ('a: !!float 1:x:y', 'a: !!int hunter2', 'a: !!float hunter2'):
+        with pytest.raises(yaml.constructor.ConstructorError) as raised:
+            yamlio.load(text)
+        assert raised.value.problem is not None and raised.value.problem.startswith(
+            'the value is not a valid '
+        )
+        assert "'x'" not in str(raised.value) and 'hunter2' not in str(raised.value)
+        assert raised.value.problem_mark is not None and raised.value.problem_mark.column == 3
 
 
 def test_a_uri_escape_that_is_not_utf8_says_what_python_says() -> None:
@@ -351,14 +359,25 @@ def test_a_source_that_is_not_text_is_a_yaml_error(tmp_path: Path) -> None:
     assert yamlio.read(tmp_path / 'a.yml', yaml.SafeLoader) == {'a': 1}
 
 
+def test_merge_keys_read_as_yaml_1_1_says() -> None:
+    """A mapping's own keys override the ones it merges, and an earlier mapping of a merged
+    sequence overrides a later one, whatever the length of the key: PyYAML 6.0.4 reads both
+    differently (see ``SafeLoader`` in test_yaml_differential.py)."""
+    text = 'a: &a {k: 1}\nb: &b {<<: *a, k: 2}\nc: {<<: *b}\nd: {<<: [{kk: 1, k: 1}, {kk: 2, j: 3}], j: 0}\n'
+    value = _core.yaml_load(text)
+    assert value['b'] == value['c'] == {'k': 2}
+    assert value['d'] == {'kk': 1, 'k': 1, 'j': 0}
+    assert _core.yaml_load(text, lines=True)['c'] == {'k': 2, '__line__': 3}
+
+
 def test_documents_with_merge_keys_and_lines_are_read_without_a_thread_each() -> None:
     """Building the values uses no thread, which would cost about a millisecond a file."""
     text = 'base: &b {x: 1}\nm: {<<: *b, y: 2}\n'
-    began = time.perf_counter()
+    began = cpu_seconds()
     for _ in range(2000):
         _core.yaml_load(text)
         _core.yaml_load(text, lines=True)
-    assert time.perf_counter() - began < 0.5
+    assert cpu_seconds() - began < 0.5
 
 
 def test_a_scalar_read_through_equals_keys_needs_no_stack() -> None:

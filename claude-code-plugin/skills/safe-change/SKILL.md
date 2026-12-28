@@ -44,11 +44,13 @@ columns, with the joins and filters on the way; keep what the change does not me
 ## 3. Gate
 
 ```bash
-konstruct gate
+konstruct gate --only-new
 ```
 
 The gate brings the graph up to date with the working tree, compares with the merge base with
-main (or `--base <ref>`) and exits 1 when the change must not be proposed. `Gate passed` means
+main (or `--base <ref>`) and exits 1 when the change must not be proposed. `--only-new` counts
+only what the change brings: a conflicting definition the base has as well is listed apart and
+does not fail it. `Gate passed` means
 there is nothing to fix. Otherwise it lists findings, each as `rule: message`, then its `file`
 and a `fix` line:
 
@@ -62,6 +64,9 @@ and a `fix` line:
 - `data-law-broken`: a total that held on all the data no longer follows from a model's SQL (a
   join on a key no test covers, a new filter, another factor). Keep what the law relies on, or
   say in the pull request that the change means to alter it.
+- `platform-definition-differs`: a metric of a deployed semantic layer that conformed to the code no
+  longer does. Change the layer to what the code computes now, or the code back (`konstruct conform`
+  shows the difference).
 - `consumer-pin-changed`: another repository pins the changed column in its `konstruct.lock`.
   Keep what the column means, or tell that repository's owners, who accept it with the command
   the finding gives.
@@ -76,13 +81,14 @@ and a `fix` line:
   build warnings say why). Keep the mark unless the data's owner agrees.
 
 Add `--no-dbt` when dbt is not installed, and `--no-warehouse` to build from files alone. The
-MCP `gate` tool checks a copy of the graph instead, from files alone, and leaves `graph.json` as
-last built: after it, the other tools answer from the last build until `konstruct build --update`
+MCP `gate` tool (with `only_new: true`, as `konstruct gate --only-new`) checks a copy of the
+graph instead, from files alone, and leaves `graph.json` as last built: after it, the other tools answer from the last build until `konstruct build --update`
 runs.
 
 ## 4. Fix and Repeat
 
-Fix each finding, then run `konstruct gate` again until it passes. When it passes, `konstruct diff`
+Fix each finding, then run `konstruct gate --only-new` again. It answers for the files as they
+are, so run it after an edit, not again without one. When it passes, `konstruct diff`
 summarises the change column by column for the pull request, and its last line is a column-aware
 `dbt build --select` that rebuilds only what the change affects.
 

@@ -16,15 +16,18 @@ from konstruct.engine.config import (
     Config,
     UntrustedConfig,
     WarehouseConfig,
+    discover_adf_files,
     discover_dag_files,
     discover_dagster_files,
     discover_definitions_files,
+    discover_glossary_files,
     discover_ingestion_files,
     discover_looker_files,
     discover_ossie_files,
     discover_powerbi_files,
     discover_spark_files,
     discover_sql_files,
+    discover_ssis_files,
     discover_warehouses,
     load_config,
     read_config,
@@ -47,8 +50,11 @@ class Status:
     sql_files: list[str] = field(default_factory=list)
     looker_files: list[str] = field(default_factory=list)
     powerbi_files: list[str] = field(default_factory=list)
+    adf_files: list[str] = field(default_factory=list)
+    ssis_files: list[str] = field(default_factory=list)
     definitions_files: list[str] = field(default_factory=list)
     dagster_files: list[str] = field(default_factory=list)
+    glossary_files: list[str] = field(default_factory=list)
     ossie_files: list[str] = field(default_factory=list)
     ingestion_files: list[str] = field(default_factory=list)
     """Loader configuration files: dlt pipelines, meltano.yml, Singer catalogs and the rest."""
@@ -82,8 +88,11 @@ class Status:
             'sql_files': self.sql_files,
             'looker_files': self.looker_files,
             'powerbi_files': self.powerbi_files,
+            'adf_files': self.adf_files,
+            'ssis_files': self.ssis_files,
             'definitions_files': self.definitions_files,
             'dagster_files': self.dagster_files,
+            'glossary_files': self.glossary_files,
             'ossie_files': self.ossie_files,
             'ingestion_files': self.ingestion_files,
             'vocabulary_files': self.vocabulary_files,
@@ -97,6 +106,12 @@ class Status:
             'missing_plugins': self.missing_plugins,
             'trust': self.trust,
         }
+
+    @property
+    def has_inputs(self) -> bool:
+        """Whether a build here has anything to read: a ``konstruct.toml``, or an input of any
+        kind discovery finds."""
+        return self.config_file is not None or any(getattr(self, key) for key in _INPUT_KEYS)
 
     def lines(self) -> list[tuple[str, str]]:
         """Each finding as a label and a sentence."""
@@ -121,8 +136,13 @@ class Status:
         for warehouse in self.warehouses or [{'name': 'none found', 'source': ''}]:
             source = f' ({warehouse["source"]})' if warehouse.get('source') else ''
             rows.append(('warehouse', f'{warehouse["name"]}{source}'))
-        if self.trust.get('files') or self.trust.get('dbt_projects'):
-            covered = [*self.trust['files'], *(f'dbt in {p}' for p in self.trust.get('dbt_projects', []))]
+        macros = self.trust.get('macro_paths', [])
+        if self.trust.get('files') or self.trust.get('dbt_projects') or macros:
+            covered = [
+                *self.trust['files'],
+                *(f'dbt in {p}' for p in self.trust.get('dbt_projects', [])),
+                *(f'macros in {m["path"]} ({m["leads"]})' for m in macros),
+            ]
             files = ', '.join(covered)
             state = {
                 'trusted': f'trusted: {files}',
@@ -141,9 +161,15 @@ class Status:
             rows.append(('looker', _files(self.looker_files, 'LookML file')))
         if self.powerbi_files:
             rows.append(('power bi', _files(self.powerbi_files, 'TMDL file')))
+        if self.adf_files:
+            rows.append(('data factory', _files(self.adf_files, 'pipeline file')))
+        if self.ssis_files:
+            rows.append(('ssis', _files(self.ssis_files, 'SSIS file')))
         rows.append(('definitions', _files(self.definitions_files, 'definitions file')))
         if self.vocabulary_files:
             rows.append(('vocabularies', _files(self.vocabulary_files, 'vocabulary file')))
+        if self.glossary_files:
+            rows.append(('glossary', _files(self.glossary_files, 'glossary file')))
         if self.ossie_files:
             rows.append(('ossie', _files(self.ossie_files, 'Ossie model')))
         if self.ingestion_files:
@@ -179,13 +205,29 @@ class Status:
             rows.append(('graph', f'{graph["path"]}, built {graph["age"]}; {state}'))
             states[len(rows) - 1] = 'attention' if graph['changed'] else 'ok'
         else:
-            rows.append(('graph', 'not built yet; run `konstruct build`'))
+            rows.append(('graph', 'not built yet; run `konstruct build`' + self._fetched_graphs()))
             states[len(rows) - 1] = 'attention'
         rows.append(
             ('skills', ', '.join(self.skills) if self.skills else 'not installed; run `konstruct install`')
         )
         states[len(rows) - 1] = '' if self.skills else 'attention'
         return [(key, value, states.get(index, '')) for index, (key, value) in enumerate(rows)]
+
+    def _fetched_graphs(self) -> str:
+        """What the graph row adds about the graphs of repositories built from GitHub in the
+        output directory (``graph.repositories``): which the commands here read, for a directory
+        with nothing to build."""
+        fetched = self.graph.get('repositories') or []
+        if not fetched or self.has_inputs:
+            return ''
+        if len(fetched) == 1:
+            return (
+                f'; commands here read {fetched[0]["path"]}, '
+                f'built from {fetched[0]["repository"]} {fetched[0]["age"]}'
+            )
+        return '; commands here need --graph: ' + ', '.join(
+            f'{g["path"]} ({g["repository"]}, built {g["age"]})' for g in fetched
+        )
 
     def text(self, style: Style | None = None) -> str:
         """The result as the CLI prints it: plain text, as ``str()`` gives, or drawn for a
@@ -214,9 +256,12 @@ _INPUT_KEYS = (
     'sql_files',
     'looker_files',
     'powerbi_files',
+    'adf_files',
+    'ssis_files',
     'definitions_files',
     'vocabulary_files',
     'ingestion_files',
+    'glossary_files',
     'ossie_files',
 )
 
@@ -239,6 +284,48 @@ def _relative(path: Path, root: Path) -> str:
         return str(path.resolve().relative_to(root))
     except ValueError:
         return str(path)
+
+
+@dataclass(frozen=True)
+class FetchedGraph:
+    """A graph ``konstruct build OWNER/REPO`` wrote: its ``graph.json``, the repository it was
+    built from (``OWNER/REPO``) and when it was written (a timestamp)."""
+
+    path: Path
+    repository: str
+    built: float
+
+    @property
+    def age(self) -> str:
+        """How long ago it was built, as status says it (``5 minutes ago``)."""
+        return _age(self.built)
+
+
+def fetched_graphs(out: Path) -> list[FetchedGraph]:
+    """The graphs of repositories on GitHub built into ``out`` (``konstruct-out/OWNER-REPO``,
+    where ``konstruct build OWNER/REPO`` writes), by path: each ``graph.json`` in a directory
+    directly inside ``out`` whose ``meta.repository`` names the repository. A directory whose name
+    starts with a dot (the scratch graphs of the hook and the gate), a symbolic link and the graph
+    of a build of a local directory are not one."""
+    from konstruct.core import jsonio
+
+    found: list[FetchedGraph] = []
+    try:
+        directories = sorted(d for d in out.iterdir() if not d.name.startswith('.'))
+    except OSError:
+        return []
+    for directory in directories:
+        path = directory / 'graph.json'
+        try:
+            if directory.is_symlink() or path.is_symlink() or not path.is_file():
+                continue
+            repository = jsonio.loads(path.read_bytes()).get('meta', {}).get('repository')
+            built = path.stat().st_mtime
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(repository, dict) and isinstance(repository.get('name'), str):
+            found.append(FetchedGraph(path, repository['name'], built))
+    return found
 
 
 def _sql_used_by(dag_files: list[Path]) -> set[Path]:
@@ -290,7 +377,7 @@ def inspect(
         root=root, config_file=_relative(config.config_file, root) if config.config_file else None
     )
     projects = (
-        [p for r in config.dbt_projects if (p := dbt.read_project(r))]
+        [p for r in config.dbt_projects if (p := dbt.read_project(r, root))]
         if config.dbt_projects is not None
         else dbt.find_projects(root)
     )
@@ -299,6 +386,8 @@ def inspect(
             artefacts = 'no target/manifest.json yet'
         elif dbt.artefacts_stale(project):
             artefacts = 'target/manifest.json is older than the project files'
+        elif dbt.artefacts_stale(project, config.dbt_vars, dbt.made_with(project)):
+            artefacts = 'target/manifest.json was made with other vars than [dbt] vars'
         else:
             artefacts = 'artefacts up to date' + (
                 '' if project.catalog_path.is_file() else ' (no catalog.json)'
@@ -317,12 +406,15 @@ def inspect(
     ]
     dags = discover_dag_files(config)
     status.dag_files = [_relative(p, root) for p in dags]
-    status.spark_files = [_relative(p, root) for p in discover_spark_files(config)]
+    status.spark_files = [_relative(p, root) for p in discover_spark_files(config, projects)]
     status.sql_files = [_relative(p, root) for p in discover_sql_files(config, projects, _sql_used_by(dags))]
     status.definitions_files = [_relative(p, root) for p in discover_definitions_files(config)]
     status.looker_files = [_relative(p, root) for p in discover_looker_files(config)]
     status.powerbi_files = [_relative(p, root) for p in discover_powerbi_files(config)]
+    status.adf_files = [_relative(p, root) for p in discover_adf_files(config)]
+    status.ssis_files = [_relative(p, root) for p in discover_ssis_files(config)]
     status.dagster_files = [_relative(p, root) for p in discover_dagster_files(config)]
+    status.glossary_files = [_relative(p, root) for p in discover_glossary_files(config)]
     status.ossie_files = [_relative(p, root) for p in discover_ossie_files(config)]
     status.ingestion_files = [_relative(p, root) for p, _ in discover_ingestion_files(config)]
     status.vocabulary_files = [_relative(p, root) for p in config.vocabulary_paths if p.is_file()]
@@ -347,8 +439,11 @@ def inspect(
                 _count(len(other.sql_files), 'SQL file'),
                 _count(len(other.looker_files), 'LookML file'),
                 _count(len(other.powerbi_files), 'TMDL file'),
+                _count(len(other.adf_files), 'Data Factory file'),
+                _count(len(other.ssis_files), 'SSIS file'),
                 _count(len(other.definitions_files), 'definitions file'),
                 _count(len(other.vocabulary_files), 'vocabulary file'),
+                _count(len(other.glossary_files), 'glossary file'),
                 _count(len(other.ossie_files), 'Ossie model'),
                 _count(len(other.ingestion_files), 'loader configuration file'),
             ]
@@ -391,6 +486,17 @@ def inspect(
         ]
     else:
         status.graph = {'exists': False, 'path': _relative(graph_path, root)}
+        fetched = fetched_graphs(out)
+        if fetched:
+            status.graph['repositories'] = [
+                {
+                    'path': _relative(f.path, root),
+                    'repository': f.repository,
+                    'built_at': datetime.fromtimestamp(f.built).isoformat(timespec='seconds'),
+                    'age': _age(f.built),
+                }
+                for f in fetched
+            ]
 
     home = home or Path.home()
     for scope, base in (('project', root), ('user', home)):
@@ -424,7 +530,7 @@ def render_config(config: Config, status: Status, warehouses: list[WarehouseConf
         '# inputs, and this file records what it found so you can pin or change it.',
         '# See https://github.com/kodexlabsio/konstruct#configuration',
         '',
-        '# dialect = "duckdb"              # SQL dialect; default: the dbt adapter, then the warehouse',
+        '# dialect = "duckdb"              # SQL dialect; default: the dbt adapter, warehouse or profile',
         '# default_catalog = "analytics"   # for unqualified tables in Airflow and SQL files',
         '# default_schema = "public"',
         '# exclude = ["scratch/**"]',

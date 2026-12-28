@@ -1,32 +1,157 @@
-# Inputs and How Lineage Works
+# Inputs and how lineage works
 
-| Input | What Konstruct reads | Status |
-|-------|---------------------|--------|
-| **dbt** | `target/manifest.json` and `catalog.json`: models, seeds, snapshots, sources, tests (attached to columns), `primary_key` constraints, exposures, descriptions, column types. Compiled SQL for lineage; `ref()` and `source()` are resolved from the manifest when only raw SQL is available | v0 |
-| **SQL** | Column-level lineage with [sqlglot](https://github.com/tobymao/sqlglot) for dbt models, warehouse views, Airflow SQL and standalone `.sql` files (`CREATE ... AS`, `INSERT ... SELECT`, `MERGE`, `UPDATE`, `DELETE`, `COPY`). Dialect from the dbt adapter or configuration | v0 |
-| **Airflow** | DAG files parsed statically (never imported): `with DAG`, assigned DAGs, `@dag`, TaskFlow, TaskGroups, `>>`, `<<`, `chain`, `cross_downstream`. Per task: dbt commands (BashOperator, `@task.bash`, Cosmos, dbt operators) resolved to models with dbt's selection syntax; SQL inline or from files; target and source tables; inlet and outlet assets | v0 |
-| **DuckDB** | Tables, views, columns, types, comments, primary keys and view definitions, read only | v0 |
-| **Postgres** | Tables, views, materialised views, partitioned tables, columns, types, comments, primary keys and view definitions, read only | v0 |
-| **Iceberg** | Any PyIceberg catalog, REST included: namespaces, tables, columns (nested struct fields as `parent.child`), field ids, identifier fields, partitioning, current snapshot. Metadata only; no data files are read | v0 |
-| **Dagster** | Definition files parsed statically (never imported): `@asset`, `@multi_asset` and `@dbt_assets` (with its dbt selection), keys and prefixes, dependencies from parameters, `ins=` and `deps=`, groups, asset jobs with their selections, and schedules. An asset's data is the dbt model, warehouse table or SQL target of the same name, and SQL an asset runs gets column lineage. Op-based jobs: `@op`, `@graph` and `@job` (nested graphs, `.alias()`, fan-in, `.map()`/`.collect()`, `graph.to_job()`), one task per op invocation named by its Dagster handle, with column lineage from each op's SQL and dbt runs from `dbt.cli([...])`. `@schedule` and sensors (`@sensor`, `@asset_sensor`, `@multi_asset_sensor`, `@run_status_sensor`, `@run_failure_sensor`): an asset sensor orders its job after the asset, a success sensor after the monitored job | v0 |
-| **PySpark** | Python jobs parsed statically (never imported): files that import PySpark, Databricks notebooks exported as source, and files that call `spark.sql`. Each SQL string passed to `.sql(...)` on a Spark session (an object whose name ends in `spark` or `session`, or only `spark` in a file that uses Snowpark) is analysed in the Spark dialect (`[spark] dialect`), so `CREATE TABLE ... AS`, `INSERT INTO` and `INSERT OVERWRITE` give the tables they write column lineage; `spark_catalog.` is the session's own catalogue and is left out of names. A string is read when it is a literal, an f-string without placeholders, a concatenation of literals or a module-level name bound once; SQL built at run time, or formatted with keyword arguments, is a warning | v0 |
-| **Looker** | LookML files (`*.lkml`), parsed with the `lkml` parser and never run, with views resolved across files: a refinement (`view: +orders`) adds to its view, a view that `extends` others takes their table and fields, and an abstract view (`extension: required`) is a base only. Each view is an exposure: a view over a table (`sql_table_name`, or the view's own name) reads that table, and each field reads the columns its SQL names as `${TABLE}.column` (in `sql`, `sql_start`, `sql_end`, `sql_latitude`, `sql_longitude`), directly or through the view's other fields (`${field}`, `${view.field}`, a dimension group's `${created_date}`) and the fields a measure filters on, so `impact` on a column reaches the Looker fields built on it and no others. A view over a derived table reads the tables its SQL reads. A table name built with Liquid or parameters, a native derived table, and a field reading a column the table does not have are warnings | v0 |
-| **Power BI** | Semantic models saved as TMDL (`*.tmdl`, as a Power BI project keeps them under `<name>.SemanticModel/definition/`), read as text, indented with tabs or spaces; no M or DAX is evaluated. Each table is an exposure named after its model and table, with its description. It reads the warehouse table its partition's M source navigates to: `Source{[Schema="dbo",Item="orders"]}` after `Sql.Database("server", "database")`, or `{[Name=...,Kind="Database"]}`, `{[Name=...,Kind="Schema"]}` and `{[Name=...,Kind="Table"]}` navigation (Snowflake, Databricks, BigQuery), directly or through a shared expression in `expressions.tmdl`; the tables a native query reads (`Value.NativeQuery` or `[Query="..."]`), in the connector's SQL dialect (T-SQL for SQL Server); for a Direct Lake partition, its `schemaName` and `entityName`; or, for incremental refresh, the policy's `sourceExpression`. Each column reads the warehouse column its `sourceColumn` names. Measures, calculated columns and calculated tables read the columns their DAX names, resolved across the model: `Table[Column]` on any table, `[Measure]` through the columns that measure reads, and a calculated column through its own DAX (names bound with `VAR` are not tables), so a measures table built on other tables is an exposure of their columns, and `impact` on a column reaches the Power BI fields built on it. Automatic date tables are left out. A partition with no warehouse table, a native query that reads none, and a column the table does not have are warnings | v0 |
-| **Loaders** | The tables ingestion tools land, from the marks each leaves in the warehouse: metadata columns, bookkeeping tables or a schema of its own (see [Loaders](#loaders)). Each schema a tool lands gets one sync task (`task.<loader>.<schema>`) that feeds its tables, and each table records its loader in `loaded_by`. Landed tables are roots: they count towards no lineage coverage, their formulas stop there, and, fed by their sync task, they are not orphans in REPORT.md | v0 |
-| **Loader configuration** | The files that configure loaders, read without running them: dlt pipelines (parsed with `ast`) and exported dlt schemas, `meltano.yml`, Singer catalogs and state files, Airbyte connections (Octavia, API exports and Terraform), Fivetran's Terraform resources, Debezium and other Kafka Connect connectors, Estuary catalogs, Sling replications, Lakeflow Connect bundles and AWS DMS table mappings (see [Loader configuration](#loader-configuration)). Each gives the loader's task, the source system's tables it reads, outside the warehouse and named after the system (`postgres.app.public.orders`), and the tables it lands, with column lineage where the file names the columns. `[ingestion] paths` chooses the files | v0 |
-| **Fivetran lineage** | When a warehouse holds the Fivetran Platform Connector's lineage tables (`source_schema`, `source_table`, `source_column`, `destination_*`, `table_lineage` and `column_lineage`, in `fivetran_log` or `fivetran_metadata`), each connection's source tables and columns are added, outside the warehouse and named in full after the connection (`salesforce_prod.Salesforce.Account`), with column lineage into the tables it lands in that warehouse, so `trace` reaches the source system while short names such as `account.name` keep meaning the landed table. The warehouse's own destination is the only one the log describes, or else the one that lands the lineage schema; the other destinations of the account are left out, and so are tables and schemas deleted from the source. Both the current `connection` table and the older `connector` are read, and an unreadable lineage schema, or one whose destination is not clear, is a warning. `[fivetran] lineage = false` turns the queries off | v0 |
-| **dlt lineage** | From each dataset's `_dlt_version` table, the newest version of each schema dlt loaded into it, read with one query: each table's resource, as a source table outside the warehouse (`dlt.github.issues`) feeding the dataset's dlt sync task, with the table as evidence; nested tables and dlt's own are left out. An unreadable table is a warning, and `[dlt] lineage = false` turns the query off | v0 |
-| **Business definitions** | `definitions.yml` files: each term's name, kind (entity, measure or term), synonyms, definition, owner, status (draft, agreed, approved, retired), approval date, grain, bound columns, required filters, unit, currency, related terms and exceptions. Terms become `term` nodes with `defines` edges to their columns, and the build warns when a bound column or filter column no longer exists (see [Business Definitions](../guide/definitions.md)) | v0 |
-| **Vocabularies** | SKOS concepts and OWL classes in Turtle, N-Triples or RDF/XML files named in `[vocabularies] paths`, read as business terms with their labels, definitions and broader concepts, through `konstruct[rdf]` (see [Business Definitions](../guide/definitions.md#vocabularies)) | v0 |
-| **Apache Ossie** | `*.ossie.yaml` semantic models (0.1.1 and the 0.2.0 draft): each metric becomes a business term of kind `measure` bound to the source columns it reads, primary keys mark entity keys and relationships link entities; anything that does not resolve is a build warning (see [Apache Ossie Models](../guide/ossie.md)) | v0 |
-| **Snowflake** | Tables, views, columns, types, comments and view definitions from each database's `information_schema`, through `konstruct[snowflake]` | v0 |
-| **BigQuery** | Datasets, tables, views and view queries through the client API, with nested `RECORD` fields and their descriptions, through `konstruct[bigquery]` | v0 |
-| **Databricks** | Unity Catalog `information_schema` for each catalogue, including struct columns, through `konstruct[databricks]` | v0 |
-| **Trino** | Tables, views, columns, types (with `row` fields as `parent.child`), view definitions and column comments from each catalogue's `information_schema`, and table comments from `system.metadata.table_comments` when the user may read it, through `konstruct[trino]`; Starburst too. SQL is read in the Trino dialect | v0 |
+Konstruct builds its graph from the files in your repository and, when you configure one, from your
+warehouse. This page lists every input it reads, says in a few lines what each one adds to the graph,
+and explains how column lineage is worked out. Inputs with more to say have a page of their own.
+
+Konstruct reads Python, notebooks and pipeline definitions as syntax and never imports them. It
+reads XML and JSON as data, and renders dbt's Jinja in a sandbox. It runs dbt (`dbt docs generate`) only in a
+project you have trusted, when the dbt artefacts are missing or stale (`[dbt] run`).
+
+## Every input
+
+| Input | What Konstruct reads | More |
+|-------|----------------------|------|
+| dbt | `manifest.json` and `catalog.json`, or the project's files | [dbt](#dbt), [Reading dbt projects](inputs-dbt.md) |
+| SQL files | `.sql` files and the SQL inside other inputs | [SQL files](#sql-files), [The SQL dialect](inputs-dialect.md) |
+| Warehouses | Metadata from DuckDB, Postgres, Snowflake, BigQuery, Databricks, Trino and Iceberg | [Warehouses](#warehouses) |
+| Airflow | DAG files | [Airflow](inputs-orchestrators.md#airflow) |
+| Dagster | Definition files: assets, ops, jobs, schedules and sensors | [Dagster](inputs-orchestrators.md#dagster) |
+| Spark and Databricks | PySpark files, notebooks, Delta Live Tables pipelines and asset bundles | [Spark and Databricks](inputs-spark.md) |
+| Looker | LookML files | [Looker](inputs-bi.md#looker) |
+| Power BI | Semantic models saved as TMDL | [Power BI](inputs-bi.md#power-bi) |
+| Azure Data Factory, Synapse and Fabric | Pipeline JSON, ARM templates and Fabric item folders | [Azure Data Factory, Synapse and Fabric](data-factory.md) |
+| SSIS | `.dtsx` packages, `.conmgr` files and `Project.params` | [SSIS](ssis.md) |
+| Alteryx | Workflows, apps and macros | [Alteryx](alteryx.md) |
+| Informatica PowerCenter | Repository exports (`POWERMART` XML) | [Informatica PowerCenter](informatica.md) |
+| Loaders | The marks ingestion tools leave on the tables they land | [Loaders](#loaders) |
+| Loader configuration | dlt, Meltano, Singer, Airbyte, Fivetran, Kafka Connect, Estuary, Sling, Lakeflow Connect and AWS DMS files | [Loader files and lineage](inputs-loaders.md) |
+| Fivetran lineage | The Fivetran Platform Connector's lineage tables | [Fivetran lineage](inputs-loaders.md#fivetran-lineage) |
+| dlt lineage | Each dataset's `_dlt_version` table | [dlt lineage](inputs-loaders.md#dlt-lineage) |
+| Business definitions | `definitions.yml` files | [Business Definitions](definitions.md) |
+| Vocabularies | SKOS concepts and OWL classes in RDF files | [Vocabularies](definitions.md#vocabularies) |
+| Business glossary | Glossary files in JSON Lines, YAML or CSV | [Business Glossary](glossary.md) |
+| dbt's semantic layer | MetricFlow semantic models and metrics in the manifest | [dbt's Semantic Layer](definitions.md#dbts-semantic-layer) |
+| Apache Ossie | `*.ossie.yaml` semantic models | [Apache Ossie Models](ossie.md) |
+| Query history | Snowflake, BigQuery and Databricks query history | [Column usage from query history](usage.md) |
+
+Where a setting below names a `paths` key, it replaces discovery for that input: Konstruct reads the
+files and directories you list. The [configuration reference](../reference/configuration.md) lists
+every key.
+
+## dbt
+
+Konstruct reads a dbt project's `target/manifest.json` and `catalog.json`:
+
+- models, seeds, snapshots and sources;
+- tests, attached to the columns they test;
+- `primary_key` constraints, exposures, descriptions and column types.
+
+It analyses each model's compiled SQL for lineage. Where only raw SQL is available, it resolves
+`ref()` and `source()` from the manifest. Without a manifest, it reads the models from their files
+and renders their Jinja in its sandbox.
+
+[Reading dbt projects](inputs-dbt.md) covers rendering, macros, packages, vars and disabled models.
+`[dbt] projects` chooses the projects; by default every `dbt_project.yml` is read.
+
+## SQL files
+
+Konstruct follows column lineage through SQL with [sqlglot](https://github.com/tobymao/sqlglot): in
+dbt models, warehouse views, Airflow tasks and standalone `.sql` files. It reads `CREATE ... AS`,
+`INSERT ... SELECT`, `MERGE`, `UPDATE`, `DELETE` and `COPY`.
+
+`[sql] paths` chooses the standalone files. By default these are the `.sql` files outside dbt folders
+that no DAG uses. [The SQL dialect](inputs-dialect.md) explains which dialect the SQL is read in.
+
+## Warehouses
+
+Konstruct reads the metadata of each warehouse `[[warehouse]]` configures, and only reads. Setting any
+warehouse turns warehouse discovery off.
+
+| Warehouse | What Konstruct reads | Install |
+|-----------|----------------------|---------|
+| DuckDB | Tables, views, columns, types, comments, primary keys, foreign keys and view definitions | Included |
+| Postgres | The same, with materialised views and partitioned tables | Included |
+| Snowflake | Tables, views, columns, types, comments and view definitions from each database's `information_schema` | `konstruct[snowflake]` |
+| BigQuery | Datasets, tables, views and view queries through the client API, with nested `RECORD` fields and their descriptions | `konstruct[bigquery]` |
+| Databricks | Unity Catalog `information_schema` for each catalogue, struct columns included | `konstruct[databricks]` |
+| Trino and Starburst | Tables, views, columns, types (`row` fields as `parent.child`), view definitions and column comments from each catalogue's `information_schema`; table comments from `system.metadata.table_comments` when the user may read it. SQL is read in the Trino dialect | `konstruct[trino]` |
+| Iceberg | Any PyIceberg catalogue, REST included: namespaces, tables, columns (nested struct fields as `parent.child`), field ids, identifier fields, partitioning and the current snapshot. No data files are read | Included |
+
+A build can also read the values of chosen text columns from DuckDB or Postgres: see
+[Category values](#category-values). The connections a repository's configuration names are used
+only once you trust the project (see
+[Trusting a Project's Connections](../reference/configuration.md#trusting-a-projects-connections)).
+
+## Airflow
+
+Konstruct parses DAG files as syntax and never imports them. Each DAG is a `dag` node and each task a
+`task`, with the tables and dbt models it reads and writes. See
+[Airflow and Dagster](inputs-orchestrators.md#airflow). `[airflow] dags` chooses the files.
+
+## Dagster
+
+Konstruct parses Dagster definition files as syntax and never imports them. Assets join the dbt
+models and tables of the same name, and op-based jobs become tasks with the column lineage of their
+SQL. See [Airflow and Dagster](inputs-orchestrators.md#dagster). `[dagster] paths` chooses the files.
+
+## Spark and Databricks
+
+Konstruct reads PySpark files, Databricks notebooks, Delta Live Tables pipelines and Databricks asset
+bundles as syntax. It follows `spark.sql(...)` strings and DataFrame code as the queries they build,
+so each table they write gets column lineage. See [Spark and Databricks](inputs-spark.md).
+
+## Looker and Power BI
+
+Each Looker view and each Power BI table is an exposure that reads the warehouse columns its fields
+name, so `impact` on a column reaches the dashboards' fields built on it. See
+[Looker and Power BI](inputs-bi.md).
+
+## Microsoft and legacy ETL tools
+
+Konstruct reads the pipelines of four ETL tools from the files they are saved in and never runs them.
+Each table they write gets column lineage and a formula for each column.
+
+- [Azure Data Factory, Synapse and Fabric](data-factory.md): pipelines, datasets, linked services,
+  Mapping Data Flows and triggers.
+- [SSIS](ssis.md): packages, their data flows and Execute SQL Tasks.
+- [Alteryx](alteryx.md): workflows, analytic apps and macros.
+- [Informatica PowerCenter](informatica.md): mappings, sessions and workflows from repository exports.
+
+## Business terms
+
+These inputs add business terms (`term` nodes) bound to the columns they describe.
+
+| Input | What Konstruct reads |
+|-------|----------------------|
+| [Business definitions](definitions.md) | `definitions.yml`: each term's name, kind (entity, measure or term), synonyms, definition, owner, status (draft, agreed, approved or retired), approval date, grain, bound columns, required filters, unit, currency, related terms and exceptions. The build warns when a bound column or filter column no longer exists |
+| [Vocabularies](definitions.md#vocabularies) | SKOS concepts and OWL classes in Turtle, N-Triples or RDF/XML files named in `[vocabularies] paths`, with their labels, definitions and broader concepts. Needs `konstruct[rdf]` |
+| [Business glossary](glossary.md) | `glossary.*` and `*.glossary.*` files (or `[glossary] paths`) in JSON Lines, YAML or CSV. Each entry's name, description, definition or formula, synonyms and acronym make a term; its `uses` become edges between terms. Unknown terms and cycles are reported |
+| [dbt's semantic layer](definitions.md#dbts-semantic-layer) | MetricFlow `semantic_models:` and `metrics:` in the manifest. Each metric (simple, ratio, derived, cumulative or conversion), and each measure no metric is named for, becomes a term with its label, description, type, formula composed to the model's columns, filters (rendered from `{{ Dimension(...) }}` templates in the sandbox) and the one column it holds. A filter that names nothing a semantic model gives is a build warning |
+| [Apache Ossie](ossie.md) | `*.ossie.yaml` models (0.1.1 and the 0.2.0 draft). Each metric becomes a `measure` term bound to the source columns it reads; primary keys mark entity keys and relationships link entities. Anything that does not resolve is a build warning |
 
 ## Loaders
 
-Konstruct recognises a loader's tables only by the full set of marks the loader documents, so an application's own `op`, `deleted` or `received_at` column, or a `tracks` table of its own, is not taken for a loader's. A mark that several tools share names the family (`singer`, `segment_spec`); a companion table that only one of them leaves in the same schema refines it, and so does a loader the project names for the table in a dbt source's `loader:`. A dbt source whose `loader:` names a tool, with no mark in the warehouse or no warehouse at all, is that tool's landed table all the same, under the name in lower case with words joined by `_` (`Fivetran` is `fivetran`).
+Ingestion tools such as Fivetran, Airbyte and dlt land tables in the warehouse. Konstruct recognises
+those tables by the marks each tool leaves, and adds the tool to the graph:
+
+- Each schema a tool lands gets one sync task, `task.<loader>.<schema>`, that feeds its tables.
+- Each landed table records its loader in `loaded_by`.
+- Landed tables are roots. They count towards no lineage coverage, their formulas stop there, and,
+  fed by their sync task, they are not orphans in `REPORT.md`.
+
+The files that configure loaders add the source system's tables in front of them: see
+[Loader files and lineage](inputs-loaders.md).
+
+### How a loader's tables are recognised
+
+- A table is a loader's only when it carries the full set of marks the loader documents. An
+  application's own `op`, `deleted` or `received_at` column, or its own `tracks` table, is left alone.
+- A mark that several tools share names the family (`singer`, `segment_spec`). A companion table
+  that only one of them leaves in the same schema refines it.
+- A dbt source's `loader:` also refines the family. A dbt source whose `loader:` names a tool is that
+  tool's landed table even with no mark in the warehouse, or with no warehouse at all. The name is
+  written in lower case with words joined by `_` (`Fivetran` is `fivetran`).
 
 | Loader | `loaded_by` | What marks its tables in the warehouse |
 |--------|-------------|----------------------------------------|
@@ -40,10 +165,10 @@ Konstruct recognises a loader's tables only by the full set of marks the loader 
 | Estuary Flow | `estuary` | `flow_published_at` with `flow_document` or `_meta/op` |
 | Debezium change events | `debezium` | `__op` or `__deleted`, with a field of the event's source block that its `ExtractNewRecordState` transformation adds, such as `__source_ts_ms`, `__source_table` or `__lsn` |
 | Kafka Connect | `kafka_connect` | `RECORD_METADATA` and `RECORD_CONTENT`, as the Snowflake connector for Kafka writes a table without schematisation |
-| AWS DMS | `dms` | Its control tables (`awsdms_apply_exceptions`, `awsdms_status`, `awsdms_suspended_tables`, `awsdms_history`), as bookkeeping; the columns it adds to replicated tables are named by its rules, so they mark nothing |
+| AWS DMS | `dms` | Its control tables (`awsdms_apply_exceptions`, `awsdms_status`, `awsdms_suspended_tables`, `awsdms_history`), as bookkeeping. Its rules name the columns it adds to replicated tables, so those columns mark nothing |
 | Google Datastream | `datastream` | The `datastream_metadata` struct, with `uuid` and `source_timestamp` |
 | Snowflake Openflow | `openflow` | `_SNOWFLAKE_INSERTED_AT`, `_SNOWFLAKE_UPDATED_AT` and `_SNOWFLAKE_DELETED` (the Snowflake connectors for PostgreSQL and MySQL too); its journal tables (`<table>_JOURNAL_<timestamp>_<number>`) as bookkeeping |
-| Databricks Lakeflow Connect | `lakeflow` | Nothing of its own; its tables come from its pipelines' configuration (see [Loader configuration](#loader-configuration)) |
+| Databricks Lakeflow Connect | `lakeflow` | Nothing of its own; its tables come from its pipelines' configuration (see [Loader files and lineage](inputs-loaders.md)) |
 | Matillion Data Loader | `matillion` | `MTLN_CDC_LAST_CHANGE_TYPE`, `MTLN_CDC_LAST_COMMIT_TIMESTAMP` and `MTLN_CDC_SEQUENCE_NUMBER` (change log), or `MTLN_CDC_DELETED` (soft deletes) |
 | Rivery (Boomi Data Integration) | `rivery` | `_rivery_last_update`, `_rivery_run_id` and `_rivery_river_id` |
 | Polytomic | `polytomic` | `_polytomic_created_at`, `_polytomic_updated_at` and `_polytomic_deleted_at` |
@@ -56,50 +181,217 @@ Konstruct recognises a loader's tables only by the full set of marks the loader 
 | Census | `census` | Its `sync_log` (`log_id`, `sync_id`, `sync_run_id`, `_census_logged_at`), with `source_objects`, `destination_objects` and `destinations` beside it, as reverse ETL logs |
 | Hightouch | `hightouch` | `sync_runs`, `sync_changelog` and `sync_snapshot` in `hightouch_audit`, as reverse ETL logs |
 
-A loader's bookkeeping tables and reverse ETL logs have `loader_role` set (`metadata`, or `raw` for Airbyte's raw tables), are fed by its task, and are not counted as landed tables. Any schema where a loader landed data, except Census and Hightouch, which only log what they sent, is evidence for an [ontology pack](ontology.md).
+### Bookkeeping tables and tools without marks
 
-Portable, Supermetrics, Windsor.ai, Azure Data Factory and Databricks Lakeflow Connect leave no documented mark on the tables they write (their names and columns are the user's choice, or the source's own), so in the warehouse their tables are recognised only when a dbt source names the loader; Lakeflow Connect's are also read from its pipelines' configuration.
+- A loader's bookkeeping tables and reverse ETL logs have `loader_role` set (`metadata`, or `raw` for
+  Airbyte's raw tables). They are fed by its task and are not counted as landed tables.
+- Any schema where a loader landed data is evidence for an [ontology pack](ontology.md). Census and
+  Hightouch are the exception: they only log what they sent.
+- Portable, Supermetrics, Windsor.ai, Azure Data Factory and Databricks Lakeflow Connect leave no
+  documented mark on the tables they write: the user or the source chooses the names and columns.
+  Their tables are recognised in the warehouse only when a dbt source names the loader. Lakeflow
+  Connect's tables are also read from its pipelines' configuration.
 
-## Loader Configuration
+## Category values
 
-Discovery reads a file only when its name and a look at its text show one of these formats, so other Python, YAML and JSON files cost one read and are left alone; files over 2 MB are not read. Nothing is imported, run or connected to. A file Konstruct cannot read, such as one nested too deeply or with a value of the wrong shape, is a warning, and the build goes on without it. Every YAML file Konstruct reads, these and the dbt projects, profiles, definitions, Ossie files and ontology packs, cannot be read when its aliases would add more than a million values once expanded, or when it is nested more than 250 levels deep, aliases expanded, or when it holds a value YAML cannot give, such as a date that does not exist, an integer of more than 4,300 digits or an escaped lone surrogate; a dbt project, profile, definitions, Ossie or pack file cannot be read either when it is neither UTF-8 nor UTF-16. A table name filled in when the loader runs (`$VAR`, `${VAR}`, a Terraform expression) is a warning too, and that table's lineage is left out rather than read as a name.
+`[categories] columns` lists text columns whose values a build reads, so that `describe` shows an
+invoice's `status` as `Paid`, `Overdue` and `Disputed`, with how often each occurs, spelt as the
+warehouse spells them. Values are read from a DuckDB file or a Postgres database the build already
+reads.
 
-| File | Loader | What Konstruct reads |
-|------|--------|----------------------|
-| dlt pipeline (`*.py` that imports `dlt` and creates a pipeline) | `dlt` | Each `dlt.pipeline(...)` assigned to a name, its `pipeline_name` and `dataset_name` (or `<pipeline>_dataset`), and what each `run` loads: `@dlt.resource` functions (`name`, `table_name`, `columns`), `@dlt.source` functions and the resources they return, `.with_resources(...)`, `sql_database` and `sql_table` with literal tables (the system and database from a literal connection URL: `postgres.app.public.orders`), and `rest_api_source` with a literal configuration (the system is the API's host). `table_name=` on `run` names the landed table. Data built any other way is a warning |
-| dlt schema (`*.schema.yaml` with `engine_version` and `tables`) | `dlt` | Each table and the resource it comes from; nested tables and dlt's own tables are left out, and the tables are found by name, since the dataset is not in the file |
-| `meltano.yml` | `meltano` | Each extractor paired with the loader that follows it in a job's `tasks`, with a schedule's loader, or with the only loader; plugins with what they `inherit_from`; the streams its `select` names without wildcards (`public-orders.*`, `public-customers.id`, `!` excluding a column), each landed as its table (`public-orders` is `orders`); the loader's `default_target_schema` and `database`, from the file or else from the defaults in the lock files `meltano lock` writes (`plugins/loaders/*.lock`, `plugins/extractors/*.lock`), with `$MELTANO_EXTRACT__LOAD_SCHEMA` as the extractor's `load_schema`, or its namespace (`tap_postgres` for `tap-postgres`); without a schema, the table is found by its name; the source database from the extractor's `database` |
-| Singer catalog (`*.json` with `tap_stream_id`) | `singer` | Each selected stream, its source schema (`schema-name` or `database-name`), table and selected columns, the tap from a `tap-<name>` in the file's path |
-| Singer state (`*state*.json` whose `bookmarks` map each stream to an object, and that is Meltano's `singer_state`, has `currently_syncing`, is in a `tap-<name>` directory or named `tap-<name>.<...>`, or holds `replication_key`, `replication_key_value` or `lsn` bookmarks) | `singer` | The streams it holds bookmarks for |
-| Airbyte Octavia project (`definition_type: connection`, with the `sources/` and `destinations/` it points to) | `airbyte` | Each selected stream with its namespace and fields (the selected fields, or every property of its schema), the source connector (`airbyte/source-postgres` is `postgres`) and its `database`, and the landed schema from `namespace_definition` (the stream's namespace, the destination's `schema` or `dataset_id`, or `namespace_format` with `${SOURCE_NAMESPACE}`) and table from `prefix` and the stream's name. A stream without a namespace reads the source's schema when its `schemas` lists one; otherwise it lands, as Airbyte lands it, in the destination's default, as does a blank `namespace_format`. A namespace definition, format or prefix that is not a literal (`${VAR}`, a Terraform expression) is a warning |
-| Airbyte connection exported from its API (`*.json` with `syncCatalog`, or `sourceId`, `destinationId` and `configurations`) | `airbyte` | The same, from the configuration API's `syncCatalog` or the public API's `configurations.streams`, one connection, a list, or a `data` list; without the source's type, the system is named after the connection |
-| Terraform (`*.tf` with `fivetran_` or `airbyte_` resources), a directory at a time | `fivetran`, `airbyte` | `airbyte_connection` with the `airbyte_source_<type>` and `airbyte_destination_<type>` resources it refers to and its `configurations.streams` (`selected_fields`); `fivetran_connector_schema_config` (its `schemas` map, or the older `schema` blocks) with the `fivetran_connector` or `fivetran_connection` it configures: each enabled table and column, a hashed column as `transformed`, landed in `<prefix>_<schema>` for a database connection or in its `destination_schema` `name`. Expressions Terraform evaluates (variables, references, functions other than `jsonencode`) are not evaluated |
-| Kafka Connect connector (`*.json` with `connector.class`, alone, with `name` and `config`, or in a list; or a `.properties` file) | `debezium`, `kafka_connect` | A Debezium connector (PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, Db2, MongoDB): each table its `table.include.list` (or `collection.include.list`) names, its database, the columns `column.include.list` names, and the topic it writes (`<topic.prefix>.<schema>.<table>`, with the database for SQL Server), after `RegexRouter` and `ByLogicalTableRouter` transformations, with Java's `$1` and `${name}` replacements. The expressions run in time linear in the topic, with `\w`, `\d`, `\s` and `(?i)` matching ASCII as Java's do by default; one with a backreference, lookaround, a possessive repeat or a Unicode class, which that matcher cannot run, one that compiles to more than 64 KiB, a connector with more than 32 transformations, a file with more than 64 distinct expressions, and a topic longer than Kafka's 249 characters, before or after routing, are warnings, and that connector's topics are left out. A sink: each topic in `topics` and the table it writes, by the connector's rules: the Debezium JDBC sink (`collection.name.format`: `${topic}` with the topic's dots as underscores, or unchanged with the passthrough naming strategy, and `${source.schema}` and `${source.table}`, which only a `<prefix>.<schema>.<table>` topic fills, from its last two names; any other placeholder is a warning; the database from `connection.url`), the Confluent JDBC sink (`table.name.format`), Snowflake (`snowflake.topic2table.map`, or the topic in capitals, in `snowflake.database.name` and `snowflake.schema.name`), BigQuery (`topic2TableMap`, `sanitizeTopics`, `defaultDataset`) and Iceberg (`iceberg.tables`). Topics are nodes of their own (`kafka.app.public.orders`), so a connector and the sink that reads its topics make one chain. Include lists with patterns, `topics.regex` and dynamic routing are warnings |
-| Estuary Flow catalog (`flow.yaml`, `*.flow.yaml`) | `estuary` | Each capture's bindings (`namespace` and `stream`) into collections, and each materialization's bindings from collections into tables (`table`, with the binding's or the endpoint's `schema` or `dataset` and `database`); the system from the connector image (`ghcr.io/estuary/source-postgres` is `postgres`). Collections are nodes of their own (`estuary.acme/public/orders`) |
-| Sling replication (YAML with `source`, `target` and `streams`, no top-level keys but those and `defaults`, `env` and `hooks`, and an `object`) | `sling` | Each stream (`schema.table`, or a file URL) not `disabled`, landed in the `object` its stream or `defaults` names, with its runtime variables filled in (`{stream_schema}`, `{stream_table}`, `{stream_name}`, `{stream_file_name}`, and `{target_schema}` left for the table to be found by name), and the columns its `select` names. The source system is named after the source connection. Wildcard streams, streams with their own `sql`, and objects with variables known only at run time are warnings |
-| Databricks Asset Bundle with Lakeflow Connect pipelines (YAML with `ingestion_definition`) | `lakeflow` | Each pipeline's `table` objects (`source_catalog`, `source_schema`, `source_table`, `destination_catalog`, `destination_schema`, `destination_table`, and `table_configuration.include_columns`), the system named after its `connection_name`, or its gateway's for a database connector. A `schema` object, which ingests tables it does not list, is a warning |
-| AWS DMS table mappings (`*.json` with `rule-type` and `object-locator`) | `dms` | Each table a selection rule includes by name and no rule excludes, landed under the names its transformation rules give (`rename`, `add-prefix`, `add-suffix`, `remove-prefix`, `remove-suffix`, case conversion), and the columns its rules rename. The task and system are named after the file. A selection by `%` pattern is a warning |
+```toml
+[categories]
+columns = ["orders.status", "customers.segment", "orders.*_type"]
+```
 
-A file's tables refine what the warehouse shows: Singer columns on a table `meltano.yml` lands make it Meltano's. When the warehouse already has the loader's sync task for a landed table, the file's source tables feed that task, which records the file in `path` and the pipeline in `pipeline`; otherwise the task is the pipeline's own (`task.dlt.shop`). Each edge from a file carries it as `evidence` (`pipelines/shop.py:4`). A file listed in `[ingestion] paths` adds a table the warehouse does not have, or every table when there is no warehouse, as an inferred table. A file that discovery found reaches only the tables the warehouse, dbt or SQL already show, since an application's own file can look like a loader's; list a file in `[ingestion] paths` to add the tables it lands. A column the file names is linked to the source system's column of the same name when the landed table has it, or when Konstruct knows no columns of the landed table.
+| Setting | Default | What it sets |
+|---------|---------|--------------|
+| `columns` | none | `relation.column` patterns in the shell's style (`*` and `?`, any case). The relation may carry its schema (`main.orders.status`). Nothing is read without a list |
+| `max_values` | 20 | The most distinct values a category may have |
+| `max_rows` | 100000 | The rows read of each table |
+| `seconds` | 30 | The time the whole build is given for these reads, at most a day |
 
-## Several Repositories
+### Who may turn it on
 
-`repositories` in `konstruct.toml` lists other repositories to build into the same graph, such as a marketing dbt project that reads tables a finance repository builds:
+- The list is honoured only from trusted configuration, like the settings that reach outside the
+  project: after `konstruct trust`, or with `--trust-config`.
+- An untrusted repository's list is ignored, and the build says so in a warning.
+
+### What a category holds
+
+- A listed text column of a base table is a category when it has at most 20 distinct values and
+  each value repeats at least twice on average. Identifiers, names and notes are not categories.
+- The values are stored on the column as `attrs.categories` in `graph.json`:
+  - `values`: each a `value`, cut at 80 characters, with its `count`, most frequent first;
+  - `rows`: the rows read;
+  - `nulls`: when there are any;
+  - `sampled`: when the table is larger than the rows read, so the counts are those of its first
+    rows.
+- The values are copied into `graph.json`, `graph.html`, `describe`, `brief` and the MCP tools, which
+  people share. List only columns whose values you are content to share.
+
+### How the values are read
+
+- Each read is one query over at most 100,000 rows of a table.
+- The whole build is given 30 seconds for all the reads, taken in the order of the relations' keys.
+- The reads run in the sandbox of [`konstruct verify`](verify.md): a DuckDB file attached read-only,
+  or a Postgres transaction that only reads.
+
+### Columns that are never read
+
+- A column [`konstruct sensitivity`](sensitivity.md) marks: a term with a `sensitivity`, a warehouse
+  tag, a masking policy, or a column computed from one.
+- A column whose name looks like personal data, a special category of it or a secret: an email,
+  phone, address, birth date, password, token, key, hash, a diagnosis, blood type, gender,
+  ethnicity, religion or salary, a social security or medical record number, a contact, next of kin
+  or owner, a location's latitude and longitude, a user agent, a person's name, and the like.
+- A view, a materialised view, a Postgres foreign table (which may run a program on the server or
+  query another server), an array or a nested field.
+
+The name check is a heuristic safety net. It matches whole words, so a word that says what kind of
+thing a column is (`product_name`, `card_type`, `city_tier`, `sort_key`) passes, and
+`product_owner_name` does not. It misses names it does not know and flags some it should not
+(`race_category`), so your list is the control. A pattern that names every column (`*`, `*.*`)
+leaves the name check as the only protection, and the build warns about it.
+
+### When a read fails
+
+- A failed read does not fail the build, with `--strict` too.
+- `meta.categories` in `graph.json` lists `notes` (a column that could not be read and why, a
+  warehouse that could not be reached, the time limit) and `not_profiled` (the relations the time
+  ran out before).
+- Two builds of the same input give the same graph unless a limit was reached.
+
+## Several repositories
+
+`repositories` in `konstruct.toml` lists other repositories to build into the same graph. For
+example, a marketing dbt project may read tables that a finance repository builds:
 
 ```toml
 repositories = ["../marketing", "../platform/airflow"]
 ```
 
-Each repository is built with its own configuration (its own `konstruct.toml`, if it has one), under the options of the build that lists it: `--no-dbt`, `--no-warehouse` and `--dialect` apply to every repository. Its analyses are cached under `konstruct-out/repositories/<name>/` of the repository that lists it; the name is the folder's, with its parent's added when two folders share one (`b-analytics`). Konstruct writes nothing to the other repositories, though dbt writes its usual `target/` there when it runs. The repositories a listed repository lists in turn are not followed.
+`impact` and `trace` then cross from one repository to the next.
 
-A relation two repositories share is one node, and a model one repository builds that another reads as a dbt source is linked column by column, so `impact` and `trace` cross from one repository to the next. A business term in one repository's `definitions.yml` can name a column another repository builds, so the finance and marketing repositories share one definition of revenue; a term defined in more than one repository is a build warning. Each repository's SQL is analysed before the graphs are merged, so a `SELECT *` over a relation another repository builds is not expanded (a build warning says so); columns the SQL names are linked. Two different things with the same id, such as two dbt packages both called `shop` with a model `stg` in different schemas, stay apart: the later repository's keeps its id with `@<name>` added (`model.shop.stg@marketing`). Nodes from another repository carry its name in `repository` and their paths relative to this one, the build watches their files for `--update` and `konstruct status`, `konstruct status` lists what it finds in each repository, and their warnings are prefixed with the repository's name.
+### How each repository is built
 
-## How Lineage Works
+- Each repository is built with its own configuration (its own `konstruct.toml`, if it has one).
+- The options of the build that lists it apply to every repository: `--no-dbt`, `--no-warehouse` and
+  `--dialect`.
+- Its analyses are cached under `konstruct-out/repositories/<name>/` of the repository that lists
+  it. The name is the folder's, with its parent's added when two folders share one (`b-analytics`).
+- Konstruct writes nothing to the other repositories. dbt writes its usual `target/` there when it
+  runs.
+- The repositories a listed repository lists in turn are not followed.
 
-- Konstruct qualifies each statement against the columns it knows (from the dbt catalog, the warehouse, or the lineage of upstream models, processed in dependency order), so `SELECT *` expands. A relation whose columns only queries that read it, or its YAML, name is not taken to have only those. sqlglot then follows every output column through CTEs, subqueries, aliases, unions and window functions to physical columns.
-- A path made only of column references and renames is `direct`; anything else (arithmetic, functions, aggregates, `CASE`, window functions) is `transformed`.
-- Columns that change which rows a model returns, without being selected (join keys, filters, GROUP BY, HAVING, QUALIFY, DISTINCT and DISTINCT ON, the columns a UNION without ALL, an INTERSECT or an EXCEPT compares, and the ORDER BY of a LIMIT), are recorded as `feeds` edges with `role: reference`, traced through CTEs. Impact reports the relations that use them but does not then mark every downstream column, which would bury the answer.
-- Nested data is followed: `o.customer.address.city`, `customer['country']`, `items[1].sku`, `unnest(items)` and `FROM t, UNNEST(t.items) AS i` with `i.sku` trace to the nested column (`orders.items.sku`), in outputs and in conditions, through CTEs; reading a field or unnesting a list counts as a direct pass-through. Struct columns, and the structs inside lists and map values, are listed field by field for every engine, named the way SQL reads them.
-- Without compiled SQL, dbt models are rendered by Konstruct in a sandbox: loops, variables, `var()` with the values `vars` in `dbt_project.yml` gives the project's models (the global ones, with the block under the project's name over them; a package's macros called from a model see the same), `ref`, `source`, `config`, the project's and packages' macros (`dbt_utils.*`), `adapter.dispatch` and dbt's cross-database macros (`dbt.date_trunc`, `dbt.cast`, `dbt.concat`, `dbt.hash`, `dbt.date_spine` and others). An unknown macro becomes a function call that keeps its arguments, so the columns passed to it stay in the lineage.
-- `var()` reads only the project's `dbt_project.yml`: a package's own `dbt_project.yml` vars and values passed with `dbt --vars` are not seen, and a value that is itself a template (`"{{ env_var('START_DATE') }}"`) is unknown, so the call's default is used. Build the project with dbt, so its compiled SQL is read, where those values change the lineage.
-- dbt models, warehouse tables with the same relation name, Airflow SQL targets and Iceberg tables merge into one node, so lineage crosses tools: a column computed in dbt, copied into a reporting table by an Airflow task, and used by a dashboard is one chain.
+### How the graphs are joined
+
+- A relation two repositories share is one node.
+- A model one repository builds and another reads as a dbt source is linked column by column.
+- A business term in one repository's `definitions.yml` can name a column another repository builds,
+  so two repositories can share one definition of revenue. A term defined in more than one
+  repository is a build warning.
+- Each repository's SQL is analysed before the graphs are merged. A `SELECT *` over a relation
+  another repository builds is therefore not expanded, and a build warning says so. Columns the SQL
+  names are linked.
+- Two different things with the same id stay apart, such as two dbt packages both called `shop`
+  with a model `stg` in different schemas. The later repository's keeps its id with `@<name>` added
+  (`model.shop.stg@marketing`).
+
+### What you see
+
+- Nodes from another repository carry its name in `repository`, and their paths relative to this
+  one.
+- The build watches their files for `--update` and `konstruct status`.
+- `konstruct status` lists what it finds in each repository.
+- Their warnings are prefixed with the repository's name.
+
+## How lineage works
+
+Konstruct reads every input into one graph of tables, columns and the tasks that move data between
+them. Column lineage comes from the SQL each input runs or stands for.
+
+- **Columns are qualified first.** Each statement is qualified against the columns Konstruct knows:
+  from the dbt catalogue, the warehouse, or the lineage of upstream models, processed in dependency
+  order. So `SELECT *` expands. A relation whose columns only the queries that read it, or its YAML,
+  name is not taken to have only those columns.
+- **Every output column is followed** through CTEs, subqueries, aliases, unions and window functions
+  to physical columns.
+- **Each step is `direct` or `transformed`.** A path made only of column references and renames is
+  `direct`. Anything else (arithmetic, functions, aggregates, `CASE`, window functions) is
+  `transformed`.
+- **Columns that choose rows are references.** Join keys, filters, `GROUP BY`, `HAVING`, `QUALIFY`,
+  `DISTINCT` and `DISTINCT ON`, the columns a `UNION` without `ALL`, an `INTERSECT` or an `EXCEPT`
+  compares, and the `ORDER BY` of a `LIMIT` change which rows a model returns without being
+  selected. They are recorded as `feeds` edges with `role: reference`, traced through CTEs. `impact`
+  reports the relations that use them, and leaves the downstream columns unmarked so the answer
+  stays readable.
+- **Nested data is followed.** `o.customer.address.city`, `customer['country']`, `items[1].sku`,
+  `unnest(items)` and `FROM t, UNNEST(t.items) AS i` with `i.sku` trace to the nested column
+  (`orders.items.sku`), in outputs and in conditions, through CTEs. Reading a field or unnesting a
+  list counts as a direct pass-through. Struct columns, and the structs inside lists and map
+  values, are listed field by field for every engine, named the way SQL reads them.
+- **One relation is one node across tools.** dbt models, warehouse tables with the same relation
+  name, Airflow SQL targets and Iceberg tables merge into one node. A column computed in dbt, copied
+  into a reporting table by an Airflow task and used by a dashboard is one chain.
+
+How dbt models are rendered, and how their packages are fetched, is on
+[Reading dbt projects](inputs-dbt.md). The dialect the SQL is read in is on
+[The SQL dialect](inputs-dialect.md).
+
+### Data files read by path
+
+A query can read files by a literal path with DuckDB's `read_parquet`, `read_csv`, `read_csv_auto`,
+`read_json` and `read_ndjson`. Those files are a relation of their own, a
+[`file` node](../reference/outputs.md). Their columns are the sources that `explain`, `impact`,
+`conflicts`, the pull request review and `check-sql` see. Two models that read the same files read
+the same columns.
+
+Which columns a file node has:
+
+- The columns of the first file the path matches that git tracks, with the extension `.parquet`,
+  `.csv` or `.tsv`: a Parquet file's schema, or a CSV file's header.
+- This holds for a read that leaves the columns as the file gives them: no `columns`, `names`,
+  `header=false` or `delim`, no option that adds columns (`hive_partitioning`, `union_by_name`,
+  `filename`), and no option that is not a literal (`names=getvariable('n')`).
+- Otherwise the file node has the columns the queries read.
+- A call that lists its columns (`columns={...}`) has those columns for itself, whatever the files
+  hold.
+
+Which files are read:
+
+- Only files git tracks. A file the workspace holds and the repository does not (a credential, a
+  build's output) is never read.
+- Where git cannot list the files (no git repository, no `git`, a repository another user owns),
+  none is read, with a warning.
+- A build of the working tree counts the files in git's index, a file added and not yet committed
+  among them. A build of a commit (the gate's base, the timeline) counts the files that commit
+  holds. Both sides of a comparison read the same kind of file.
+- Never read as data: a symbolic link, a submodule's files, a file whose name is not UTF-8, a Git LFS
+  pointer, and, in a commit, a file a `filter` attribute stores as other text (the working tree has
+  the real file). A build that meets one warns and lists it in the graph's `meta.unread_files`. The
+  gate cannot tell what such a base file held, so it reports a change that makes a sensitive term's
+  column disappear as one it cannot judge.
+- Nothing is read through a symbolic link or in `.git`, and a URL is never fetched.
+
+How paths match:
+
+- A path is matched as DuckDB matches it. `?` is one byte. `**` stands for any number of folders and
+  may appear once. A trailing `**` is every file below.
+- A path of over 64 parts or 1,024 bytes matches nothing.
+
+Size limits:
+
+- A Parquet footer over 16 MiB, or a schema of over 100,000 elements, is not read.
+- A CSV header of over 20,000 fields or 256 KiB is not read.
+
+### Changes to data files
+
+- A pull request that edits, adds or deletes a data file such a relation reads is a changed relation
+  in `konstruct diff`, the pull request review and the gate.
+- The columns are compared at each side, as the first file the path matches at that side gives
+  them. A deleted file, or a new one that sorts before the others, changes them as an edit does.
+- A column that is gone is breaking when a model reads it, or reads it from a model that passes
+  every column on (`select *`).
+- A side whose file is over 256 MiB in a commit, or cannot be read, is not compared. The columns a
+  model reads that the other side's file lacks are still reported as breaking.

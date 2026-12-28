@@ -189,7 +189,7 @@ node:
   warehouse.
   \item \textbf{Warehouses}: DuckDB, Postgres, Snowflake, BigQuery, Databricks, Trino and Iceberg
   through any PyIceberg catalogue, read for tables, columns, types, comments, keys and views.
-  \item \textbf{Meaning}: \cmd{definitions.yml}, SKOS and OWL vocabularies~\citep{skos,owl2},
+  \item \textbf{Meaning}: \cmd{definitions.yml}, business glossaries, SKOS and OWL vocabularies~\citep{skos,owl2},
   Apache Ossie models, and column usage from the query history of \usageWarehouses{} warehouses.
 \end{itemize}
 A column computed in dbt, copied into a reporting table by an Airflow SQL task, written by a
@@ -258,6 +258,23 @@ Power BI, and, where nothing defines one, a proposal read from the code (an aggr
 grain, a numeric column named as a measure, an entity count), which is always inferred and never
 approved; and the shortest, most trusted path of relationships between a pair of entities, whose
 confidence is the weakest on the way, with its composed cardinality and the joins that follow it.
+\cmd{konstruct joins} proposes joins from the data itself: it reads the values of each column
+read-only, keeps for each the smallest of the hashes of its distinct values, and for each
+pair of a unique column and a column of the same kind estimates how much of one column's distinct
+values the other holds, with a confidence interval that has no width when both sketches hold their
+column whole. A proposal carries its cardinality and its evidence, and says whether the graph has
+the relationship already, lacks it, or declares the reverse.
+\cmd{konstruct benchmark} (the MCP tool \cmd{benchmark\_metric}) sets each metric against how the public dbt projects of a
+definition atlas define the same one. The atlas holds no SQL, only the structure of each definition read from a project
+under a permissive licence: the aggregation, what a ratio divides by, whether it counts distinct values, the
+conditions on the rows, how NULL is handled, the grain, the joins, and the fingerprint of the formula under the identity test
+with its source columns named by their words. The definitions of a concept are clustered into variants, definitions being of one
+variant when they have the same structure. For a project's metric the command says which variant
+it is and how many projects use it, how it differs from the most common one in the vocabulary of
+\cmd{konstruct conflicts} (a filter added or missing, another denominator, distinct or non-distinct counting, NULL
+handling, grain, joins), how many projects have each condition, and the nearest public projects with their links and licences.
+
+\cmd{konstruct redefine} changes what a term means once: it finds the columns and measures that compute the term's current definition by the formula identity test, among the columns of SQL, dbt models and Airflow DAGs and the measures of LookML and Power BI and under any name, plans a text edit for each at the span of its condition or expression in its own syntax where the edit can be exact (a Power BI measure is reported, not edited, since DAX and SQL differ in blanks, case and filter context) and reports the rest with its file and line, names every input it searched, and certifies the result by building the project before and after the edits, checking that each rewritten formula is identical to the new definition and that no column that does not depend on one has changed; the MCP tool \cmd{redefine\_plan} returns the same plan without writing anything.
 \cmd{konstruct compile-metric} compiles a metric, grouped by entities, properties and time grains
 and filtered by conditions on properties, to SQL without running it: from the relation whose rows
 hold the metric, it joins only along relationships the project shows many-to-one or one-to-one, onto
@@ -342,16 +359,33 @@ range, worded in plain English, with what each affects and whether its terms wer
 \cmd{konstruct timeline} builds the ontology at each commit of a range from that commit's own
 files and lists what each commit added, removed, renamed or changed in its entities,
 relationships, properties and metrics, with their trust and approvals;
-\cmd{konstruct diff} and \cmd{konstruct gate} review changes, and \cmd{konstruct lock} pins, in
+\cmd{konstruct whymoved} splits the change of a metric from one period to another exactly over the source
+rows that moved it, by the sums of its composed formula for each combination of the source
+columns its filters, joins and group-bys read, and names for each top segment the loader, models,
+files and tasks it passes through;
+\cmd{konstruct diff} and \cmd{konstruct gate} review changes, \cmd{konstruct review} says which
+business numbers a change gives a new meaning, with \cmd{verify --effect --base} what each does
+on the project's seeds or a warehouse, and \cmd{konstruct lock} pins, in
 a lockfile, what each upstream column a project reads means and fails when that changes;
+\cmd{konstruct prove} computes a metric in the read-only sandbox and commits to the source rows behind it in a Merkle sum tree, and \cmd{konstruct audit} checks that proof, and a sample of the opened rows, without the warehouse;
+\cmd{konstruct diligence} maps a set of standard KPIs to a project's governed definitions, proves and signs each one per period into a pack, and lets a counterparty check the pack without the data, with each definition's departures from the standard one computed again from the proofs;
+\cmd{konstruct assure} audits a company's financial statement lines, each mapped to its governed definition and proved for the period, with revenue sampled by monetary unit on its proof's Merkle sum tree (the size from the population, materiality and a Poisson confidence factor, the systematic draw seeded from the commitment's root, each sampled line vouched to a committed customer master and the misstatements projected to an upper limit by the cell method), the journal tested with each flagged line opened from its commitment, and cash receipts and receivables reconciled to counterparties' confirmations through the private data handshake; an opinion follows from these figures and materiality by a stated rule, \cmd{konstruct assure verify} repeats every check from the signed audit file without the data, and the result is not a statutory audit opinion;
 \cmd{konstruct receipts} records
 what an answer rests on (each column's composed formula, row conditions, sources, bound terms and
 verification state) and later reports the answers whose basis has changed;
+\cmd{konstruct handshake} lets a pair of organisations learn how many customers they share, what those customers are worth to one of them and whether their definitions agree, by private set intersection on ristretto255 over files, without either showing the other a customer list;
+\cmd{konstruct pledge} applies the same intersection to the collateral schedules of a pair of lenders to one borrower, with each asset known by several normalised keys (a VIN with its check digit, an invoice fingerprint, a manufacturer and serial) and counted once, each lender's amount advanced summed under additive ElGamal for that lender alone, the matched rows revealed only when both lenders consent, and a receipt both sign with ed25519 that commits to each schedule;
 \cmd{konstruct define},
+\cmd{konstruct brief} gathers what one question needs, the terms it names or means with what each is built from, the tables and columns that hold them and how they join, and can hide a term and the formula of every term built from it,
 \cmd{konstruct ontology}, \cmd{konstruct entity}, \cmd{konstruct metric}, \cmd{konstruct relate}
 and \cmd{konstruct conflicts} answer what things mean, \cmd{konstruct compile-metric} writes the
 SQL of a metric asked for by entities and properties, and
 \cmd{konstruct check-sql} checks a query against them without running it;
+and \cmd{konstruct conflicts} answer what things mean,
+\cmd{konstruct check-sql} checks a query against them without running it, and
+\cmd{konstruct conform} checks the semantic views, metric views and Ossie models deployed on
+data platforms against what the code computes, with the identity test's error bound on each
+metric it finds the same;
 \cmd{konstruct sensitivity} follows columns that a business term, an ontology pack or a warehouse
 tag or masking policy marks sensitive through the column lineage, hashes included, until every
 read of them is a configured sanitiser or an aggregate over groups the SQL requires to hold at
@@ -359,12 +393,30 @@ least $k$ distinct values of a foreign key to the people it is about (a count of
 input's own key, bounds rows, not people), and
 \cmd{konstruct erasure} lists the relations that hold one person's rows by following a key
 through copies, hashed copies, foreign keys and joins;
+\cmd{konstruct twin} draws a synthetic copy of the raw tables the project reads, with keys,
+foreign keys, ranges and date orders that hold by construction, and solves its row counts, means and
+category weights so that the numbers the project's own SQL makes of it reach values given;
+\cmd{konstruct simulate} states a decision as a change to the raw columns of such a twin, a factor on
+a number, a share of rows taken out with the rows that refer to them, a category replaced, a date
+moved or rows added, applies it exactly or refuses it, runs the project's own models over
+independent twins before and after, and reports each number's change with an interval, the path of
+models and filters that carried it, and where the run and the lineage disagree;
+\cmd{konstruct heal} states a change to a source table, a rename, a replacement by other columns, a
+column moved to another table or a recoded value, rewrites the models, SQL files and Airflow SQL
+tasks that read it, and writes a patch only for the rewrites it has proved: the old project and the
+healed project run over the same twins in the old and the new shape, and every output column must
+be identical row for row;
 \cmd{konstruct export} writes OpenLineage events (\cmd{openlineage}), Mermaid (\cmd{mermaid}),
 Graphviz (\cmd{dot}), CSV (\cmd{csv}), Apache Ossie (\cmd{ossie}), and the ontology as OWL in
 Turtle (\cmd{owl}), a Snowflake semantic view (\cmd{semantic-view}) and Databricks metric views
-(\cmd{metric-view}); \cmd{konstruct plugins}
+(\cmd{metric-view}), and as ODCS data contracts (\cmd{odcs}), which
+\cmd{konstruct contract} checks against the graph; \cmd{konstruct plugins}
 lists the installed plugins, which add inputs, export formats, gate checks, ontology packs and
-MCP tools, and whether each runs; and \cmd{konstruct install}, \cmd{konstruct mcp} and
+MCP tools, and whether each runs; \cmd{konstruct ask} answers a question about the data with a
+language model, every number of the answer computed by Konstruct, and \cmd{konstruct agent} has a
+model make a change in a copy of the project and keeps it only when Konstruct has verified it
+(Section~\ref{sec:model-answers}), \cmd{konstruct crew} runs a team of model agents whose every
+claim is audited and whose memory marks itself stale when a fact it rests on changes, \cmd{konstruct attest} signs a ledger of those runs that anyone checks and samples; and \cmd{konstruct install}, \cmd{konstruct mcp} and
 \cmd{konstruct hook} connect coding agents. The Python API, \cmd{konstruct.Project}, returns
 typed results for each question, and \cmd{graph.html} is one offline file with the lineage,
 formulas, terms, verification results and usage. \cmd{konstruct serve} sends the same viewer from
@@ -377,9 +429,9 @@ with the question.
 
 \paragraph{Grounding agents} \cmd{konstruct mcp} runs a Model Context Protocol server with
 \mcpTools{} tools: \cmd{impact}, \cmd{trace}, \cmd{path}, \cmd{search}, \cmd{describe},
-\cmd{query}, \cmd{explain}, \cmd{history}, \cmd{define}, \cmd{conflicts}, \cmd{ontology},
-\cmd{entity}, \cmd{metric}, \cmd{relate}, \cmd{compile\_metric}, \cmd{sensitivity}, \cmd{erasure}, \cmd{diff}, \cmd{gate}, \cmd{check\_sql}, \cmd{check\_history}, \cmd{release\_notes}, \cmd{timeline},
-\cmd{mutation\_test}, \cmd{why}, \cmd{definition\_effect}, \cmd{receipt}, \cmd{laws} and \cmd{lock\_check}. Answers are the same structured results the Python API returns, so an
+\cmd{query}, \cmd{explain}, \cmd{history}, \cmd{define}, \cmd{brief}, \cmd{conflicts}, \cmd{ontology},
+\cmd{entity}, \cmd{metric}, \cmd{relate}, \cmd{joins}, \cmd{compile\_metric}, \cmd{sensitivity}, \cmd{erasure}, \cmd{simulate}, \cmd{heal\_plan}, \cmd{diff}, \cmd{gate}, \cmd{check\_sql}, \cmd{verify\_answer}, \cmd{crew\_ask}, \cmd{crew\_memory}, \cmd{conform}, \cmd{check\_history}, \cmd{release\_notes}, \cmd{timeline},
+\cmd{mutation\_test}, \cmd{why}, \cmd{why\_moved}, \cmd{definition\_effect}, \cmd{receipt}, \cmd{laws}, \cmd{lock\_check}, \cmd{contract\_check}, \cmd{prove\_metric}, \cmd{audit\_proof}, \cmd{assure\_run}, \cmd{assure\_verify}, \cmd{diligence\_pack}, \cmd{diligence\_verify}, \cmd{pledge\_check}, \cmd{pledge\_verify}, \cmd{attest\_build} and \cmd{attest\_verify}. Answers are the same structured results the Python API returns, so an
 agent learns a column's formula, its sources, which of its edges the data confirmed, the approved
 definition of the business term it holds, its owner and the entities it touches, before it writes
 a query that joins or aggregates. The server rereads the graph whenever it changes, and
@@ -391,10 +443,12 @@ with the commands each step needs.
 runs can still be wrong. \cmd{konstruct check-sql} reads a query without running it and composes
 each aggregated output column down to source columns, with the filters on its way, as the graph's
 columns are composed. It reports a measure that leaves out a filter its approved definition
-requires or computes it differently, a column of a retired term, a sum, count or average over a
-join that repeats the rows it aggregates, judged from the keys, tests and relationships of the
-ontology, and names the project does not have. Each finding carries its fix, and where a fix
-changes only the measure the result carries the corrected query. A match by name alone is never
+requires or computes it differently, a measure named for one term that reads only other terms'
+columns, a result in cents of a column the project reads in whole units, a column of a retired
+term, a sum, count or average over a join that repeats the rows it aggregates, judged from the
+keys, tests and relationships of the ontology and from the grain at which a definition binds a
+value, and names the project does not have. Each finding carries its fix, and where a fix changes
+only the measure the result carries the corrected query. A match by name alone is never
 an error, since an agent told that a correct query is wrong will break it. With
 \cmd{--history}, the same checks run over a warehouse's query history and count the queries,
 runs and people that compute an approved measure differently from its definition.
@@ -414,3 +468,76 @@ so an agent can fix the change and run the gate again. \cmd{konstruct hook} runs
 Claude Code hook after an agent edits SQL or dbt YAML, from files alone, so the findings arrive
 next to the edit. The GitHub Action runs the same check on a
 pull request when it is configured with \cmd{gate: true}.
+
+\paragraph{Answers and changes by a model}
+\label{sec:model-answers}
+A language model that answers a business question writes numbers, and a number it writes is not
+evidence. \cmd{konstruct ask} gives the model Konstruct's tools and one way to compute a number:
+a query that Konstruct compiles from a governed definition or checks with \cmd{check-sql}, runs
+read-only in the sandbox of \cmd{konstruct verify}, and keeps as a result with an identifier. The
+model writes each number of its answer as a reference to a value of a result, or to arithmetic over
+such values, and Konstruct evaluates the reference and writes the value in. An answer guard in the
+Rust core then reads the answer: it finds every token that states a quantity (amounts with
+separators, currencies and scale suffixes, percentages, percentage points, basis points and
+multiples, numbers in words, and words with digits in them), reading the text as Unicode
+compatibility normalisation writes it, sets aside those that state none (dates, years after a word
+of time, times, ordinals, list markers, versions and a few names), and refuses each number written
+by hand that the question does not state, naming the reference that would give it when a computed
+value of the same unit does. It also refuses a value the query states rather than reads from the
+data, which Konstruct finds by following each column of the result to the expressions that
+compute it. A refused
+answer returns to the model for a bounded number of rounds. The guarantee is about numbers: each
+number of a verified answer was computed by Konstruct, and the receipt names its query, the
+definition it follows, the check's verdict and its source columns by lineage. The prose, and so the
+reasoning, is not checked, and a small number written in words is not read. The MCP tool
+\cmd{verify\_answer} applies the same tracing to an answer written with ordinary numbers: it reruns
+the queries an agent ran and matches each number, at the precision it is written to, to a value, or
+to a difference, sum, ratio or relative change of a pair of values of one column, which it reports
+as derived and weaker than a value it backs.
+
+\cmd{konstruct agent} lets a model edit SQL, YAML files of models and definitions, and LookML, and
+no other file, only in a private copy of the project. When the model is done, Konstruct builds the copy, runs the gate against the project as it
+was, checks the SQL of every relation the change alters, and, for every governed metric the user
+did not name as one the change may move, shows the formula of each column that holds it identical by
+the identity test or, failing that, computes the metric before and after on the project's data,
+each relation composed from the project's own SQL. A change that fails returns to the model with
+the findings; only a change that passes is emitted, as a patch with a receipt that gives each
+named metric's values before and after and says first how many approved metrics the change moves. Equal values show the metric unchanged on the data the
+project has, not on every database.
+
+\cmd{konstruct crew} composes these into a team: a Lead that plans and delegates, an Analyst that
+computes and follows lineage, an Engineer that proposes a change under the checks of
+\cmd{konstruct agent}, a Steward that compares definitions, and an Auditor. Each role is a prompt
+and a restricted set of tools, and every message passes through one bus, so a run's transcript,
+and the run itself when its recorded turns are sent back, is reproduced exactly. Each paragraph or
+list item an agent writes is a claim, and the Auditor strikes any claim with a number the guard
+refuses, a cited result \cmd{check\_sql} did not pass, a value its query wrote as a constant, or a
+name the graph does not hold, before the model judges what is left; a claim without a verdict is
+struck. The Engineer may move only the governed metrics the person names when asking, as with
+\cmd{konstruct agent}, so a change that moves any other is refused by the checks above. What passes is kept
+as memory, each item pinned to the composed-formula digests of the columns it read, the rows and
+columns of the relations it read or named, the facts of the metrics over them (definition,
+filters, formula and the conditions on their rows), the definitions it followed and the bytes of
+the data files it read; an item that would rest on no fact is not kept. Before each run the pinned keys
+are compared with the graph as built, visiting each key and each pin once, and every item one of
+whose facts changed is marked stale with the change; a stale item is shown to the agents without
+its numbers, never as a fact. \cmd{konstruct crew watch} compares the same facts between looks and
+wakes the Lead on a commit, a changed formula or definition, or a governed metric outside the
+band of its earlier values. The MCP tools \cmd{crew\_ask} and \cmd{crew\_memory} offer the same.
+
+\cmd{konstruct attest} gathers the runs of \cmd{ask}, \cmd{crew} and \cmd{agent} over a period
+into one ledger. Each run writes a record of its receipt with secrets redacted, the time it was
+issued, the part of the receipt its measures are computed from and digests that seal both, and the
+ledger measures each run from its record alone: the numbers it stated, those
+traced to a result Konstruct computed, those the guard refused, the claims the Auditor passed and
+struck, the definitions it cited with their digests then, and the amount at stake in its traced
+numbers. The runs are the leaves of a Merkle sum tree whose nodes carry these counts and amounts,
+so the root commits to the totals as well as the runs, and the ledger is signed with ed25519 over a
+domain of its own. A record that does not parse, does not match its digest, or is a link or not a
+regular file is left out with a code, and a run whose definition has changed since is listed,
+as the memory marks an item stale. \cmd{konstruct attest verify} repeats the counts, totals, root,
+time of making and signature without the records, and with them every measure, every file found
+and each file left out, which is opened and measured again; \cmd{konstruct attest sample}
+draws runs by monetary unit on the tree, or uniformly, from the root and a seed the relying party
+chooses after it receives the ledger, each with its measured part and its path to the root. The MCP tools \cmd{attest\_build} and
+\cmd{attest\_verify} measure a period without signing and check a ledger or sample.

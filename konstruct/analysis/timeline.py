@@ -25,15 +25,17 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import hashlib
 import logging
+import re
 import secrets
 import shutil
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlglot.dialects.dialect import Dialect
 
@@ -53,6 +55,7 @@ from konstruct.core import jsonio
 from konstruct.core.graph import Graph
 from konstruct.engine import snapshot
 from konstruct.inputs import dbt
+from konstruct.inputs.dialect import inferred_of, option_dialect
 from konstruct.semantics.world_facts import KINDS, Formulas, World, WorldChange, world_diff, world_of
 
 if TYPE_CHECKING:
@@ -78,8 +81,13 @@ log = logging.getLogger('konstruct')
 
 FORMAT_VERSION = 1
 """The version of the timeline's JSON document and of the worlds it caches."""
-CACHE_BYTES = 1 << 30
+CACHE_BYTES = 512 << 20
 """How large the cache may grow: past it, the worlds built longest ago go first."""
+WORLD_BYTES = 64 << 20
+"""The largest world the cache keeps: one larger is built again when it is next needed."""
+WORLD_VERSION = 2
+"""The version of the worlds the cache keeps, apart from the timeline's document: 2 holds each
+condition on a metric's rows once (``World.conditions``)."""
 ANALYSES = 4
 """How many projects' analysis caches it keeps."""
 BACK = 20
@@ -261,6 +269,10 @@ def _field(kind: str, name: str, before: Any, after: Any, say: _Wording) -> list
         return [f'no longer: {say.condition(str(r))}' for r in gone] + [
             f'now: {say.condition(str(r))}' for r in new
         ]
+    if name == 'digest':
+        # The digest of a formula composed only so far: the words are in its formula's change, or
+        # where that reads alike, the change is upstream of it.
+        return [] if not (before and after) else ['its formula changed upstream of where it is composed to']
     if name == 'confidence':
         return [_trust(before, after)]
     if name == 'check':
@@ -546,6 +558,84 @@ def timeline(
     return result
 
 
+def compare(
+    root: Path,
+    base: str,
+    head: str = 'HEAD',
+    *,
+    graph: Graph | None = None,
+    cache: bool = True,
+    user_settings: bool = True,
+) -> tuple[list[WorldChange], list[str]]:
+    """What changed in the business's meaning from the commit ``base`` to the commit ``head``, as
+    one change rather than commit by commit: the world at each, built from its own files as
+    :func:`timeline` builds it, compared and worded, each read without the user's own dbt settings
+    where ``user_settings`` is false. Returns the changes and what could not be
+    read.
+
+    Raises:
+        konstruct.analysis.diff.DiffError: The project is not in a git repository, a ref names no
+            commit, or the world at either could not be built.
+    """
+    found = compare_worlds(root, base, head, graph=graph, cache=cache, user_settings=user_settings)
+    return found.changes, found.notes
+
+
+class Compared(NamedTuple):
+    """Two worlds compared (:func:`compare_worlds`)."""
+
+    changes: list[WorldChange]
+    """What changed in the business's meaning, worded."""
+    notes: list[str]
+    """What could not be read."""
+    before: World
+    """The world at the base."""
+    after: World
+    """The world at the head."""
+
+
+def compare_worlds(
+    root: Path,
+    base: str,
+    head: str = 'HEAD',
+    *,
+    graph: Graph | None = None,
+    cache: bool = True,
+    user_settings: bool = True,
+) -> Compared:
+    """:func:`compare`, with the world at each side, which hold the numbers that did not change.
+
+    Raises:
+        konstruct.analysis.diff.DiffError: The project is not in a git repository, a ref names no
+            commit, or the world at either could not be built.
+    """
+    root = Path(root)
+    top = Path(run_git(root, 'rev-parse', '--show-toplevel').strip())
+    prefix = root.resolve().relative_to(top.resolve())
+    notes: list[str] = []
+    # Both sides rendered the same way, by the sandbox from their own files, so a model the change
+    # does not touch reads alike at both.
+    worlds = _Worlds(root, top, prefix, graph, cache, notes, rendered=True, user_settings=user_settings)
+    try:
+        built = []
+        for ref in (base, head):
+            sha = resolve_ref(root, ref)
+            world = worlds.at(sha)
+            if world is None:
+                from konstruct.analysis.diff import DiffError
+
+                raise DiffError(f'the project at {ref} ({sha[:7]}) could not be built to compare its meaning')
+            built.append(world)
+        before, after = built
+        changes = world_diff(before, after)
+        for change in changes:
+            change.english = word(change, after.dialect or before.dialect, worlds.texts(before, after))
+    finally:
+        worlds.close()
+    notes += list(dict.fromkeys(n for world in built for n in world.notes))
+    return Compared(changes, notes, before, after)
+
+
 def _parent(repository: Repository, sha: str) -> str | None:
     found = repository.git('rev-parse', '--verify', '--quiet', f'{sha}^').strip()
     return found or None
@@ -599,8 +689,21 @@ class _Worlds:
     """The world at each commit, built once each and kept in the user's cache by commit."""
 
     def __init__(
-        self, root: Path, top: Path, prefix: Path, graph: Graph | None, cache: bool, notes: list[str]
+        self,
+        root: Path,
+        top: Path,
+        prefix: Path,
+        graph: Graph | None,
+        cache: bool,
+        notes: list[str],
+        rendered: bool = False,
+        user_settings: bool = True,
     ) -> None:
+        """With ``rendered``, every dbt model at every commit is rendered by Konstruct's sandbox from
+        that commit's files, none kept as dbt compiled it today, so two commits whose files are the
+        same read the same."""
+        self.rendered = rendered
+        self.user_settings = user_settings
 
         self.root = root
         self.top = top
@@ -612,10 +715,35 @@ class _Worlds:
                 'what konstruct verify found of keys and relationships in the data now holds at every commit'
             )
         self.manifests = self._manifests(graph)
+        self.vars = dbt.built_vars(graph)
+        """The vars every commit's dbt projects are read with: those the graph was built with."""
+        meta = graph.meta if graph is not None else {}
+        self.dialect = option_dialect(meta)
+        """The dialect every commit is read in where the graph's build was given one with
+        ``--dialect``; a commit's konstruct.toml names its own."""
+        self.inferred = inferred_of(meta) if graph is not None else None
+        """The adapters every commit's projects without a profile are rendered and read for: those
+        the graph's build took from the repository's files, whatever chose the build's own
+        dialect, as a commit's tree may not hold the files above the project it was taken from."""
+        from konstruct import __version__
+
+        # The version that built a world, too: a release may read the same files into another one.
         self.extra = [
             str(FORMAT_VERSION),
+            f'world {WORLD_VERSION}',
+            __version__,
+            _source(),
+            'rendered' if rendered else 'compiled',
             _digest([(where, _lasting(m), _lasting(c), i, p) for where, m, c, i, p in self.manifests]),
             _digest(self.integrity),
+            # The target a model is read for may come from outside the repository, where the
+            # user's own settings are read; where they are not, none of them is read for the key.
+            _digest(dbt.target_environment(root) if user_settings else None),
+            f'user settings {user_settings}',
+            # And the vars it is read with, from the command line.
+            _digest(self.vars),
+            # And the dialect it is read in and the adapter it is rendered for, as given or inferred.
+            _digest([self.dialect, self.inferred.records() if self.inferred is not None else None]),
         ]
         self.directory = snapshot.user_cache('timeline') if cache else None
         if self.directory is not None and not snapshot.private_directory(self.directory):
@@ -631,6 +759,7 @@ class _Worlds:
         self.built = 0
         self.scratch = Path(tempfile.mkdtemp(prefix='konstruct-timeline-'))
         self.present: dict[str, bytes] | None = None
+        self.held: snapshot.Held = snapshot.Held()
         """The files in the tree and their blobs, while the tree is whole."""
         self.last: tuple[str, World, Formulas] | None = None
         """The commit built last, its world and its formulas, which the next world built is worded
@@ -647,10 +776,14 @@ class _Worlds:
         found = []
         here = (self.top / self.prefix).resolve()
         for project in dbt.find_projects(here):
+            project.user_settings = self.user_settings
             try:
                 manifest = jsonio.loads(project.manifest_path.read_bytes())
             except (OSError, ValueError):
-                continue
+                if project.manifest_path.exists():
+                    continue
+                # No manifest: each commit's models are read from its files alone.
+                manifest = {'metadata': {'project_name': project.name}, 'nodes': {}, 'sources': {}}
             catalog: dict[str, Any] | None
             try:
                 catalog = jsonio.loads(project.catalog_path.read_bytes())
@@ -659,7 +792,8 @@ class _Worlds:
             if not isinstance(manifest, dict):
                 continue
             where = project.root.resolve().relative_to(here).as_posix()
-            inputs = compile_inputs(project)
+            # As the commits' are read: by an untrusted build (_world).
+            inputs = compile_inputs(project, dbt.kept_files(project, False))
             packages = installed_packages(project)
             found.append((where, manifest, catalog if isinstance(catalog, dict) else None, inputs, packages))
         if (
@@ -765,13 +899,22 @@ class _Worlds:
         return world
 
     def _save(self, sha: str, world: World) -> None:
+        """Keep ``world`` in the cache, when it can be: the cache saves time, and a world it cannot
+        hold (too large, or text JSON cannot write) is built again when it is next needed."""
         path = self._path(sha)
-        if path is not None and (not path.exists() or snapshot.private(path)):
-            with contextlib.suppress(OSError):
-                jsonio.write_text(
-                    path, jsonio.dumps({'format_version': FORMAT_VERSION, 'world': world.to_dict()})
-                )
-                path.chmod(0o600)
+        if path is None or (path.exists() and not snapshot.private(path)):
+            return
+        try:
+            data = jsonio.dumps({'format_version': FORMAT_VERSION, 'world': world.to_dict()})
+        except (TypeError, ValueError, MemoryError) as error:
+            log.debug('konstruct: the world at %s is not cached: %s', sha[:7], error)
+            return
+        if len(data) > WORLD_BYTES:
+            log.debug('konstruct: the world at %s is not cached: %s bytes', sha[:7], len(data))
+            return
+        with contextlib.suppress(OSError):
+            jsonio.write_text(path, data)
+            path.chmod(0o600)
 
     def _build(self, sha: str) -> World:
         """The world at ``sha``, built from its files in this timeline's own tree, which holds
@@ -783,7 +926,7 @@ class _Worlds:
             if present is None:
                 tree.mkdir()  # a new directory, so nothing in it is a link that leads elsewhere
                 present = {}
-            snapshot.write_tree(self.top, sha, self.prefix, tree, present)
+            self.held = snapshot.write_tree(self.top, sha, self.prefix, tree, present)
             self.present = present
             root = tree / self.prefix
             if not root.is_dir():
@@ -807,10 +950,22 @@ class _Worlds:
         from konstruct.engine.build import build_graph
         from konstruct.engine.config import load_config
         from konstruct.inputs.dbt_commit import manifest_at
+        from konstruct.inputs.dialect import Inference, adapter_for, infer
 
         config = load_config(root, out_dir=self.scratch / 'out', trusted=False)
-        config.override(run_dbt=False, warehouses=False, plugins=False)
+        config.override(run_dbt=False, warehouses=False, plugins=False, vars=self.vars, dialect=self.dialect)
+        config.inferred = self.inferred
+
+        def inferred() -> Inference:
+            # Without the graph, read from the commit's files once a project asks, as its build reads them.
+            if config.inferred is None:
+                config.inferred = infer(root)
+            return config.inferred
+
+        config.user_settings = self.user_settings
         config.discover_warehouses = False
+        config.tracked = self.held
+        config.unread = self.held.unread
         config.html = False
         notes: list[str] = []
         if config.repositories:
@@ -820,9 +975,19 @@ class _Worlds:
         for where, manifest, catalog, inputs, packages in self.manifests:
             if not (root / where / 'dbt_project.yml').is_file():
                 continue
-            project = dbt.read_project(root / where)
+            project = dbt.read_project(root / where, root)
             if project is None:
                 continue
+            project.user_settings = self.user_settings
+            if not (manifest.get('metadata') or {}).get('adapter_type'):
+                # No manifest was kept: the models are rendered for the profile's adapter, else
+                # the dialect given or the repository's, as the build renders them, so each is in
+                # the form the world's dialect reads.
+                adapter = adapter_for(project, config.dbt_target, config.dialect, inferred)
+                manifest = {
+                    **manifest,
+                    'metadata': {**(manifest.get('metadata') or {}), 'adapter_type': adapter},
+                }
             outside = sorted(
                 {
                     str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
@@ -836,8 +1001,22 @@ class _Worlds:
                     'so its models are not read'
                 )
                 continue
+            if project.outside:
+                # Resource paths leaving the project were dropped when it was read, so the rest of
+                # the project is read; the commit is still named for trying.
+                notes.append(
+                    f'the dbt project in {where} names paths outside the project '
+                    f'({", ".join(sorted(project.outside))}), so those paths are not read'
+                )
             at = manifest_at(
-                manifest, catalog, project, keep=config.inside, compiled_from=inputs, packages=packages
+                manifest,
+                catalog,
+                project,
+                keep=config.inside,
+                compiled_from=None if self.rendered else inputs,
+                packages=packages,
+                target=dbt.target_name(project, config.dbt_target),
+                vars=config.dbt_vars,
             )
             written.append(project.manifest_path)
             jsonio.write_text(project.manifest_path, jsonio.dumps(at.manifest))
@@ -849,6 +1028,8 @@ class _Worlds:
                     'the macros of installed dbt packages (dbt_packages) are not in git, so these models, '
                     f"rendered from the commit's files, are rendered without them: {', '.join(at.package_macros)}"
                 )
+            if at.unsure_enabled:
+                notes.append(f'the dbt project in {where}: {dbt.unsure_enabled(at.unsure_enabled)}')
             if at.uncatalogued:
                 notes.append(
                     "the columns of models whose files differ from today's are read from their SQL, "
@@ -909,7 +1090,7 @@ class _Worlds:
         if not self.built:
             _prune(self.directory)
             return
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, TypeError, ValueError, MemoryError):
             if (
                 self.loaded is not None
                 and self.saving
@@ -921,6 +1102,32 @@ class _Worlds:
                 jsonio.write_text(marker, self.generation())
                 marker.chmod(0o600)
         _prune(self.directory)
+
+
+@functools.cache
+def _source() -> str:
+    """What the installed package's Python and Rust core are, for a build that is not a release: the cache of
+    worlds one version of Konstruct built is not read by another, and a version number alone does
+    not tell two builds between releases apart."""
+    from konstruct import __version__
+
+    if not re.search(r'dev|\+', __version__) and not (Path(__file__).parents[2] / '.git').exists():
+        return ''
+    found = hashlib.sha256()
+    for path in _hashed():
+        with contextlib.suppress(OSError):
+            found.update(path.name.encode())
+            found.update(path.read_bytes())
+    return found.hexdigest()[:16]
+
+
+def _hashed() -> list[Path]:
+    """The files the cache key of a build between releases hashes: the package's Python and the
+    Rust core it loads, which composes formulas and renders Jinja."""
+    from konstruct import _core
+
+    package = Path(__file__).parents[1]
+    return [*sorted(p.resolve() for p in package.rglob('*.py')), Path(_core.__file__).resolve()]
 
 
 def _prune(directory: Path) -> None:

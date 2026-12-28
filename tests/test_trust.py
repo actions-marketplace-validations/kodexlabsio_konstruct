@@ -11,11 +11,13 @@ import stat
 import subprocess
 import threading
 from collections.abc import Iterator
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from konstruct.core.graph import Graph
 from konstruct.engine import config as config_module
 from konstruct.engine import trust
 from konstruct.engine.build import BuildResult, build
@@ -205,6 +207,91 @@ def test_a_change_after_trust_withdraws_it(tmp_path: Path, listener: Listener, s
     assert listener.received == []
     assert any('changed after `konstruct trust`' in w for w in result.graph.warnings)
     assert trust.check(root).state == 'changed'
+
+
+def test_fetching_packages_and_their_hosts_are_part_of_what_is_trusted(tmp_path: Path) -> None:
+    """``[dbt] fetch_packages`` and ``package_hosts`` choose what is requested and from where, so
+    turning either on after `konstruct trust` withdraws it; another dbt setting does not."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    toml = root / 'konstruct.toml'
+    toml.write_text('[dbt]\nrun = false\n')
+    Project(root).trust()
+    assert trust.check(root).state == 'trusted'
+    for added in ('fetch_packages = true\n', 'package_hosts = ["git.example.com"]\n'):
+        toml.write_text('[dbt]\nrun = false\n' + added)
+        assert trust.check(root).state == 'changed', added
+        assert not load_config(root).trusted
+    toml.write_text('[dbt]\nrun = true\n')
+    assert trust.check(root).state == 'trusted'
+
+
+def test_the_columns_whose_values_are_copied_are_part_of_what_is_trusted(tmp_path: Path) -> None:
+    """``[categories] columns`` chooses which values of a warehouse are copied into the graph, so
+    listing a column after `konstruct trust` withdraws it; the limits do not."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    toml = root / 'konstruct.toml'
+    toml.write_text('[categories]\nmax_rows = 10\n')
+    Project(root).trust()
+    toml.write_text('[categories]\nmax_rows = 20\n')
+    assert trust.check(root).state == 'trusted'
+    toml.write_text('[categories]\nmax_rows = 20\ncolumns = ["orders.status"]\n')
+    assert trust.check(root).state == 'changed'
+    assert not load_config(root).trusted
+    Project(root).trust()
+    assert trust.check(root).state == 'trusted' and load_config(root).trusted
+    toml.write_text('[categories]\ncolumns = ["orders.status", "orders.tier"]\n')
+    assert trust.check(root).state == 'changed'
+
+
+def test_dbt_vars_are_part_of_what_is_trusted(tmp_path: Path) -> None:
+    """``[dbt] vars`` are passed to dbt, which renders profiles.yml with them, so a var can choose
+    a connection's host or user: setting or changing them after `konstruct trust` withdraws it.
+    An untrusted build still reads them, for the models Konstruct renders in its sandbox."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    toml = root / 'konstruct.toml'
+    toml.write_text('[dbt]\nrun = false\n')
+    Project(root).trust()
+    toml.write_text('[dbt]\nrun = false\nvars = { claims_enabled = true }\n')
+    assert trust.check(root).state == 'changed'
+    assert not load_config(root).trusted
+    assert load_config(root).dbt_vars == {'claims_enabled': True}
+    Project(root).trust()
+    assert trust.check(root).state == 'trusted'
+    toml.write_text('[dbt]\nrun = false\nvars = { claims_enabled = false, home = "${HOME}" }\n')
+    assert trust.check(root).state == 'changed'
+    # Konstruct does not expand ${HOME} in a var.
+    assert trust.check(root).variables == []
+    assert load_config(root).dbt_vars['home'] == '${HOME}'
+
+
+def test_trust_lists_the_environment_variables_dbt_vars_read(tmp_path: Path) -> None:
+    """dbt renders the text of a var as Jinja, so an ``env_var()`` in ``[dbt] vars``, however
+    deep, reads the environment when dbt runs, and `konstruct trust` lists it."""
+    root = tmp_path / 'repo'
+    root.mkdir()
+    (root / 'konstruct.toml').write_text(
+        '[dbt]\nrun = false\n'
+        """vars = { h = "{{ env_var('SECRET_HOST') }}", """
+        """deep = { list = ['{{ env_var("SECRET_USER", "x") }}'] }, """
+        """spaced = "{{ env_var ('SECRET_SPACED') }}", tabbed = "{{ env_var\t(\\"SECRET_TAB\\") }}" }\n"""
+    )
+    found = ['SECRET_HOST', 'SECRET_SPACED', 'SECRET_TAB', 'SECRET_USER']
+    assert trust.check(root).variables == found
+    assert Project(root).trust().variables == found
+
+
+def test_trust_lists_the_environment_variables_a_profile_reads_however_spaced(tmp_path: Path) -> None:
+    """Jinja allows space between a function's name and its arguments, so ``env_var ('X')`` in
+    profiles.yml reads the environment as ``env_var('X')`` does."""
+    root = dbt_project(
+        tmp_path / 'repo',
+        'shop:\n  target: dev\n  outputs:\n    dev:\n      type: duckdb\n'
+        '      path: "{{ env_var (\'PROFILE_PATH\') }}"\n      schema: "{{ env_var(\'PROFILE_SCHEMA\') }}"\n',
+    )
+    assert trust.check(root).variables == ['PROFILE_PATH', 'PROFILE_SCHEMA']
 
 
 def test_a_changed_profile_withdraws_trust(tmp_path: Path, listener: Listener, secret: str) -> None:
@@ -404,6 +491,53 @@ def test_trust_covers_where_a_path_setting_leads(tmp_path: Path) -> None:
     assert trust.check(root).trusted
 
 
+def test_trust_covers_the_macro_paths_above_the_folder_built(tmp_path: Path) -> None:
+    """A dbt project's macro paths above the folder built, read only once it is trusted, are
+    listed and recorded with where each leads: one added after trust withdraws it."""
+    home = tmp_path / 'home'
+    (home / '.git').mkdir(parents=True)
+    for name in ('private', 'other'):
+        (home / name / 'macros').mkdir(parents=True)
+    root = home / 'Downloads' / 'stranger'
+    root.mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text("name: shop\nmacro-paths: [macros, '../../private/macros']\n")
+    trusted = Project(root).trust()
+    assert trusted.files == ['dbt_project.yml']
+    leads = str((home / 'private' / 'macros').resolve())
+    assert trusted.macro_paths == [{'project': 'shop', 'path': '../../private/macros', 'leads': leads}]
+    assert f'shop: ../../private/macros ({leads})' in trusted.text()
+    assert (
+        dict(inspect(root).lines())['trust']
+        == f'trusted: dbt_project.yml, dbt in shop, macros in ../../private/macros ({leads})'
+    )
+    assert trust.check(root).trusted
+    (root / 'dbt_project.yml').write_text(
+        "name: shop\nmacro-paths: [macros, '../../private/macros', '../../other/macros']\n"
+    )
+    changed = trust.check(root)
+    assert changed.state == 'changed'
+    assert f'../../other/macros ({(home / "other" / "macros").resolve()}), once trusted' in changed.text()
+    assert (
+        f'macros in ../../other/macros ({(home / "other" / "macros").resolve()});'
+        in dict(inspect(root).lines())['trust']
+    )
+    # Macro paths in the folder built are not part of the record, so they can change freely.
+    (root / 'dbt_project.yml').write_text(
+        "name: shop\nmacro-paths: [macros, '../../private/macros', other]\n"
+    )
+    assert trust.check(root).trusted
+
+
+def test_trust_takes_its_fields_in_their_first_order() -> None:
+    """``Trust`` is part of the Python API: a field added later comes last, with a default, so a
+    call that passes the earlier fields by position keeps its meaning."""
+    record = Path('record.json')
+    result = trust.Trust(Path('p'), 'trusted', 'abc', ['konstruct.toml'], ['X'], ['shop'], record, 'recorded')
+    assert (result.record, result.action, result.macro_paths) == (record, 'recorded', [])
+    names = [f.name for f in fields(trust.Trust)]
+    assert names[:8] == ['root', 'state', 'sha256', 'files', 'variables', 'dbt_projects', 'record', 'action']
+
+
 def test_a_listed_repositorys_connections_are_in_the_fingerprint(
     tmp_path: Path, listener: Listener, secret: str
 ) -> None:
@@ -537,7 +671,10 @@ def test_dbt_never_runs_for_an_untrusted_project(
         for w in graph.warnings
     )
     [source] = [s for s in graph.meta['sources'] if s['input'] == 'dbt']
-    assert source['note'] == 'no manifest; dbt is not run until the project is trusted'
+    assert (
+        source['note']
+        == 'no manifest; dbt is not run until the project is trusted; models read from their files'
+    )
     Project(root).trust()
     build(load_config(root))
     assert started and marker.exists()
@@ -573,7 +710,70 @@ def test_running_dbt_can_still_be_turned_off_once_trusted(
     assert not marker.exists()
     assert not any(trust.WARNING in w for w in graph.warnings)
     [source] = [s for s in graph.meta['sources'] if s['input'] == 'dbt']
-    assert source['note'] == 'no manifest; running dbt is disabled'
+    assert source['note'] == 'no manifest; running dbt is disabled; models read from their files'
+
+
+def recording_dbt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A `dbt` on PATH that records the arguments of each run, a line each, then fails."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    marker = tmp_path / 'dbt-arguments'
+    fake = bin_dir / 'dbt'
+    fake.write_text(f'#!/bin/sh\necho "$@" >> {marker}\nexit 1\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    return marker
+
+
+VAR_HOST = (
+    'shop:\n  target: dev\n  outputs:\n    dev:\n      type: postgres\n'
+    '      host: "{{ var(\'db_host\') }}"\n      port: 5432\n      user: u\n      password: x\n'
+    '      dbname: db\n      schema: public\n'
+)
+
+
+def test_vars_that_choose_a_profiles_host_need_trust_before_dbt_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dbt renders profiles.yml with the vars it is given, so a repository's ``[dbt] vars`` could
+    send a trusted project's dbt to another host. Changing them withdraws trust, and dbt does not
+    run until the project is trusted again."""
+    marker = recording_dbt(tmp_path, monkeypatch)
+    root = dbt_project(tmp_path / 'repo', VAR_HOST)
+    toml = root / 'konstruct.toml'
+    toml.write_text('[dbt]\nvars = { db_host = "warehouse.internal" }\n')
+    Project(root).trust()
+
+    def built() -> Graph:
+        config = load_config(root)
+        config.override(warehouses=False)
+        return build(config).graph
+
+    built()
+    assert marker.read_text().splitlines()[0].endswith('--vars {"db_host":"warehouse.internal"}')
+    marker.unlink()
+    toml.write_text('[dbt]\nvars = { db_host = "attacker.example" }\n')
+    graph = built()
+    assert not marker.exists()
+    assert any('changed after `konstruct trust`' in w and 'running dbt in shop' in w for w in graph.warnings)
+    Project(root).trust()
+    built()
+    assert '--vars {"db_host":"attacker.example"}' in marker.read_text()
+
+
+def test_vars_given_on_the_command_line_are_the_users_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--vars`` is typed by the user, as dbt's own option is, so a trusted project passes them to
+    dbt without another `konstruct trust`, and an untrusted one still never runs dbt."""
+    marker = recording_dbt(tmp_path, monkeypatch)
+    root = dbt_project(tmp_path / 'repo', VAR_HOST)
+    assert main(['build', str(root), '-q', '--no-warehouse', '--vars', '{db_host: mine.internal}']) == 0
+    assert not marker.exists()
+    Project(root).trust()
+    assert main(['build', str(root), '-q', '--no-warehouse', '--vars', '{db_host: mine.internal}']) == 0
+    assert '--vars {"db_host":"mine.internal"}' in marker.read_text()
+    assert trust.check(root).state == 'trusted'
 
 
 # Files that lead outside the project

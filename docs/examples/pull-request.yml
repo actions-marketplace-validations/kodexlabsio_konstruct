@@ -1,9 +1,10 @@
-# konstruct on pull requests: comments with what the change does to the data stack, column by
-# column, and fails when it removes a column that something downstream still reads.
+# konstruct on pull requests: comments with what the change does to the meaning of the business's
+# numbers and to the data stack, column by column, and fails when it removes a column that
+# something downstream still reads.
 #
-# Copy to .github/workflows/konstruct.yml in a dbt or SQL repository. `dbt parse` gives konstruct the
-# manifest it needs to resolve ref() and source(); it needs a profile but no warehouse connection.
-# Replace dbt-duckdb with your adapter, and drop the dbt step if the repository has no dbt project.
+# Copy to .github/workflows/konstruct.yml in a dbt or SQL repository. Like the Action, it never runs
+# dbt or the pull request's macros: konstruct reads each dbt model from its files at the base and at
+# the head and renders it in its own sandbox, so the job needs no profile and no warehouse.
 name: konstruct
 
 on:
@@ -26,30 +27,61 @@ jobs:
       # Installing konstruct from source compiles it.
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install konstruct and dbt
-        run: |
-          uv tool install git+https://github.com/kodexlabsio/konstruct
-          uv tool install dbt-core --with dbt-duckdb
-
-      - name: Parse the dbt project
-        run: dbt parse --quiet
+      - name: Install konstruct
+        run: uv tool install git+https://github.com/kodexlabsio/konstruct
 
       - name: Build the graph
-        run: konstruct build --no-warehouse
+        run: konstruct build --no-warehouse --no-dbt
 
-      - name: Compare with the base branch
-        run: konstruct diff --base "origin/${{ github.base_ref }}" --format markdown -q > konstruct.md
+      # Optional: the stricter check an agent passes before opening a pull request, run first so
+      # the comment can give its findings. --only-new fails only on what the pull request brings,
+      # not on what the base has as well; --name-only-listed lists a pair of columns that share
+      # only a name rather than fail on it. Its exit status fails the job in the last step.
+      - name: Gate
+        id: gate
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          set +e
+          konstruct gate --base "$BASE" --no-update --only-new --name-only-listed --json-file gate.json -q > gate.md
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+
+      # The comment, led by what the change does to the meaning of each business number, within
+      # 10,000 characters with the gate's findings after it; the job summary holds the whole
+      # review. `konstruct verify --effect --seeds`, with the same options, adds the data effect on
+      # the project's dbt seeds. A review that cannot run leaves the column-level diff instead.
+      - name: Review the change
+        env:
+          BASE: origin/${{ github.base_ref }}
+          SUMMARY: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gate=()
+          if [ -f gate.json ]; then gate=(--gate gate.json); fi
+          if ! konstruct review --base "$BASE" --format markdown --comment konstruct.md "${gate[@]}" --summary-url "$SUMMARY" -q > review.md; then
+            failed="**Konstruct could not review what this change does to business numbers**"
+            konstruct diff --base "$BASE" --format markdown -q > review.md || true
+            if [ "$(wc -m < review.md)" -le 9800 ]; then
+              { echo "${failed}; the column-level review follows."; echo; cat review.md; } > konstruct.md
+            else
+              echo "${failed}; the column-level review is in the [job summary](${SUMMARY})." > konstruct.md
+            fi
+          fi
+          cat review.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
         run: |
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file konstruct.md --edit-last \
-            || gh pr comment "${{ github.event.pull_request.number }}" --body-file konstruct.md
+          gh pr comment "$PR" --body-file konstruct.md --edit-last || gh pr comment "$PR" --body-file konstruct.md
 
       - name: Fail on breaking changes
-        run: konstruct diff --base "origin/${{ github.base_ref }}" --fail-on-breaking -q > /dev/null
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: konstruct diff --base "$BASE" --fail-on-breaking -q > /dev/null
 
-      # Optional: the stricter check an agent passes before opening a pull request.
-      - name: Gate
-        run: konstruct gate --base "origin/${{ github.base_ref }}" --no-update -q
+      - name: Fail on the gate
+        if: steps.gate.outputs.status != '0'
+        run: |
+          cat gate.md
+          exit 1

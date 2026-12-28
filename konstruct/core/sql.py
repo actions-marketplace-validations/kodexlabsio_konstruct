@@ -9,43 +9,66 @@ from __future__ import annotations
 
 import datetime
 import functools
+import hashlib
+import logging
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Literal, NamedTuple, TypeVar
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect, DialectType, NormalizationStrategy
-from sqlglot.errors import OptimizeError, SqlglotError
+from sqlglot.errors import OptimizeError, ParseError, SqlglotError, TokenError
 from sqlglot.lineage import Node as LineageNode
 from sqlglot.lineage import lineage, to_node
 from sqlglot.optimizer.qualify import qualify
+from sqlglot.optimizer.resolver import Resolver
 from sqlglot.optimizer.scope import Scope, build_scope
 from sqlglot.schema import MappingSchema
 
-from konstruct.core.graph import reading_key, relation_key, split_reading
+from konstruct.core.graph import file_key, key_part, reading_key, relation_key, split_reading
 
 # What parsing SQL can raise: sqlglot's parse functions can fail with TypeError, ValueError,
-# AttributeError or RecursionError rather than a SqlglotError, for example on `->` in DuckDB, `#>`
-# in Postgres or `{:}` in BigQuery.
+# AttributeError, IndexError or RecursionError rather than a SqlglotError, for example on `->` in
+# DuckDB, `#>` in Postgres, `{:}` in BigQuery or `map(1)` in Spark.
 PARSE_ERRORS: tuple[type[Exception], ...] = (
     SqlglotError,
     TypeError,
     ValueError,
     AttributeError,
+    IndexError,
     RecursionError,
 )
+
+# sqlglot's warnings quote the SQL they are about (a statement it reads as a command, an
+# expression it cannot type), and the CLI writes warnings to stderr, which CI keeps in its logs: a
+# model's SQL can hold a password. Its errors, which Konstruct reports, are raised, not logged.
+logging.getLogger('sqlglot').setLevel(logging.ERROR)
 
 Transform = Literal['direct', 'transformed']
 
 STAR_UNKNOWN = 'SELECT * over relations with unknown columns'
+UNPARSED = 'could not parse the SQL'
+"""How the error of SQL that does not parse begins; :func:`parse_problem` says where."""
 LINEAGE_FAILED = 'column lineage failed'
 # Marks a select item added so that a star passes a column on by name.
 PASSED_ON = 'konstruct_passed_on'
+_WRITTEN = 'konstruct_written'
+# Marks a join written with USING, which qualify writes as an ON.
+_USING = 'konstruct_using'
+# Marks a query that selects a bare star, which qualify expands into the columns it selects.
+_STARRED = 'konstruct_starred'
 PARTIAL_COLUMNS = (STAR_UNKNOWN, LINEAGE_FAILED)
 """How the errors of a statement whose columns may not be all its relation has begin."""
+UNRESOLVED = '?'
+"""The expression of an output column whose lineage reaches nothing: the query it is read from
+has no such column, as where a macro Konstruct could not render stands for that query's columns."""
+MACRO = 'KONSTRUCT_MACRO'
+"""The function the sandbox renders a call of a macro it does not know as, with its arguments."""
 
 # dbt adapter types (and common aliases) to sqlglot dialect names.
 DIALECTS: dict[str, str] = {
@@ -94,9 +117,82 @@ def aggregate_sql(kind: str, expression: str) -> str | None:
 
 
 def dialect_for(name: str | None) -> str | None:
+    """The sqlglot dialect of a dbt adapter or profile type (``sqlserver`` is ``tsql``), or None
+    when sqlglot has none of that name (``glue``, ``vertica``): reading SQL in a dialect sqlglot
+    does not know fails, so such a type names no dialect and the SQL is read in the default."""
     if not name:
         return None
-    return DIALECTS.get(name.lower(), name.lower())
+    name = name.lower()
+    return DIALECTS.get(name) or (name if name in Dialect.classes else None)
+
+
+_KEEPS_TEXT = frozenset({exp.DType.VARCHAR, exp.DType.NVARCHAR, exp.DType.TEXT})
+
+
+def keeps_value(to: exp.Expr | None) -> bool:
+    """Whether a cast to the type ``to`` gives back the number it casts: a double (eight bytes, but
+    for its rounding) or BigQuery's ``BIGNUMERIC``. A decimal rounds to its places wherever the
+    source has more, which the SQL does not tell (``0.1234`` as ``NUMERIC(38, 2)`` is ``0.12``), a
+    ``FLOAT`` or ``REAL`` is four bytes in PostgreSQL and DuckDB, and a whole number truncates, so
+    a cast to any of them is part of a formula. Text is :func:`keeps_text`."""
+    return isinstance(to, exp.DataType) and to.this in (
+        exp.DType.DOUBLE,
+        exp.DType.UDOUBLE,
+        exp.DType.BIGDECIMAL,
+    )
+
+
+def keeps_text(to: exp.Expr | None) -> bool:
+    """Whether ``to`` is text of no set length, which keeps whether a value is there but not how it
+    orders or compares (``'10' < '9'``), nor, past a dialect's own length (256 in Redshift, 30 in a
+    SQL Server ``CAST``), the whole value."""
+    return isinstance(to, exp.DataType) and to.this in _KEEPS_TEXT and not to.expressions
+
+
+DATE_PARTS = frozenset(
+    {
+        'YEAR', 'ISOYEAR', 'QUARTER', 'MONTH', 'WEEK', 'ISOWEEK', 'DAY', 'DAYOFWEEK', 'DAYOFYEAR', 'HOUR',
+        'MINUTE', 'SECOND', 'MILLISECOND', 'MICROSECOND',
+    }
+)  # fmt: skip
+"""The date and time parts a truncation names, as BigQuery and the unit-first dialects write them."""
+_TRUNCATIONS = (exp.DateTrunc, exp.TimestampTrunc, exp.DatetimeTrunc, exp.TimeTrunc)
+
+
+def _date_part(node: exp.Expr | None, text: bool) -> exp.Expr | None:
+    """The date part ``node`` names when it is one written as a name (``MONTH``, ``WEEK(MONDAY)``),
+    as the unit of a truncation (as text, ``text``, the way sqlglot reads ``DATE_TRUNC``'s); else
+    None."""
+    if isinstance(node, exp.Column) and not node.table and node.name.upper() in DATE_PARTS:
+        name = node.name.upper()
+        return exp.Literal.string(name) if text else exp.var(name)
+    if isinstance(node, exp.Week) and isinstance(node.this, exp.Column) and not node.this.table:
+        return exp.WeekStart(this=exp.var(node.this.name.upper()))
+    return None
+
+
+def date_part_last(tree: exp.Expr) -> exp.Expr:
+    """``tree`` with each truncation written date first and part last (BigQuery's
+    ``DATE_TRUNC(order_date, MONTH)``) read that way, where SQL of no known dialect was parsed as
+    the unit-first dialects write it: the part, read as a column, is the unit, and what was read
+    as the unit is the value truncated. A truncation whose unit is a date part already is left as
+    it is."""
+    for node in list(tree.find_all(*_TRUNCATIONS)):
+        unit = node.args.get('unit')
+        part = _date_part(node.this, isinstance(node, exp.DateTrunc))
+        if part is None or unit is None:
+            continue
+        if isinstance(unit, exp.Literal | exp.Var):
+            if not unit.is_string and not isinstance(unit, exp.Var):
+                continue
+            if unit.name.upper() in DATE_PARTS:
+                continue
+            value: exp.Expr = exp.column(unit.name.lower())
+        else:
+            value = unit
+        node.set('this', value)
+        node.set('unit', part)
+    return tree
 
 
 @dataclass(frozen=True)
@@ -122,6 +218,11 @@ class StatementLineage:
     # For each output column, the positions in ``conditions`` of those that sit on a query the
     # column is computed through: a filter in a CTE the column never reads does not shape its rows.
     row_conditions: dict[str, list[int]] = field(default_factory=dict)
+    # For each output column, the positions in ``conditions`` of the filters on any query its value
+    # is computed through, on any of its inputs: those that shape which rows it is computed from,
+    # where ``row_conditions`` keeps only those that hold on all of them. A filter in a CTE beside
+    # the one the column reads is in neither.
+    shaped_by: dict[str, list[int]] = field(default_factory=dict)
     # The output columns whose value aggregates rows or computes a window over them: a filter of a
     # query that reads one, here or in another relation, chooses among values made from rows it
     # never saw.
@@ -130,6 +231,16 @@ class StatementLineage:
     # name as canonical text has it (``db.main.orders#2``, or the relation for one read once): two
     # columns of the relation with the same reading come from the same rows.
     readings: dict[str, str] = field(default_factory=dict)
+    # Each LEFT JOIN of a CTE or subquery grouped by the columns the join's ON sets equal to the
+    # other side, which so keeps every row of that side once, where nothing outside the joined
+    # query reads its values but the output columns listed (see :func:`_keyed_joins`): the
+    # positions in ``conditions`` of the joined query's conditions and of the ON (``conditions``),
+    # of its grouping and the ON alone (``keys``), and the output columns that read it
+    # (``columns``).
+    keyed_joins: list[dict[str, list[Any]]] = field(default_factory=list)
+    # Whether a query of the statement selects a set-returning function (``SELECT UNNEST(tags)``),
+    # which makes several rows of one with no condition to say so.
+    makes_rows: bool = False
     # The relations read only on the side of an outer join that may find no row of them, with
     # that join's side (LEFT, RIGHT or FULL), and those read before a window function, QUALIFY
     # or LIMIT, with those steps: their own conditions apply there. And the relations whose every
@@ -138,6 +249,16 @@ class StatementLineage:
     nullable: dict[str, str] = field(default_factory=dict)
     read_before: dict[str, list[str]] = field(default_factory=dict)
     star_reads: dict[str, list[str]] = field(default_factory=dict)
+    # The files the statement reads by a literal path, by the relation key it reads them as (see
+    # :func:`files_as_relations`).
+    files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Every column of a relation a query of the statement names from the relation itself, wherever
+    # it does: one a CTE selects and nothing after it reads neither reaches an output nor decides a
+    # row, yet the statement fails without it. A star names none: it selects what the relation has.
+    columns_read: list[tuple[str, str]] = field(default_factory=list)
+    # The select items with no name, in any query of the statement, that call a macro the sandbox
+    # did not know (:data:`MACRO`), as SQL: like a star, each may stand for any columns.
+    macros: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,11 +274,17 @@ class StatementLineage:
             'expressions': self.expressions,
             'conditions': self.conditions,
             'row_conditions': self.row_conditions,
+            'shaped_by': self.shaped_by,
             'aggregated': self.aggregated,
             'readings': self.readings,
+            'keyed_joins': self.keyed_joins,
+            'makes_rows': self.makes_rows,
             'nullable': self.nullable,
             'read_before': self.read_before,
             'star_reads': self.star_reads,
+            'files': self.files,
+            'columns_read': [list(r) for r in self.columns_read],
+            'macros': self.macros,
         }
 
     @classmethod
@@ -175,17 +302,34 @@ class StatementLineage:
             expressions=dict(data.get('expressions', {})),
             conditions=list(data.get('conditions', [])),
             row_conditions={k: list(v) for k, v in data.get('row_conditions', {}).items()},
+            shaped_by={k: list(v) for k, v in data.get('shaped_by', {}).items()},
             aggregated=list(data.get('aggregated', [])),
             readings=dict(data.get('readings', {})),
+            keyed_joins=[{k: list(v) for k, v in j.items()} for j in data.get('keyed_joins', [])],
+            makes_rows=bool(data.get('makes_rows', False)),
             nullable=dict(data.get('nullable', {})),
             read_before={k: list(v) for k, v in data.get('read_before', {}).items()},
             star_reads={k: list(v) for k, v in data.get('star_reads', {}).items()},
+            files={k: dict(v) for k, v in data.get('files', {}).items()},
+            columns_read=[(r, c) for r, c in data.get('columns_read', [])],
+            macros=list(data.get('macros', [])),
         )
 
 
 _JINJA_EXPR = re.compile(r"(['\"]?)\{\{.*?\}\}(['\"]?)", re.DOTALL)
 _JINJA_BLOCK = re.compile(r'\{%.*?%\}|\{#.*?#\}', re.DOTALL)
 PLACEHOLDER = '__konstruct__'
+DIGEST = 'KONSTRUCT_DIGEST'
+"""The function a canonical expression too long to print in full is named by, with its digest."""
+MAX_READINGS = 16_384
+"""The most times a statement may read one relation, through CTEs that more than one reference
+reads (each CTE joined to itself doubles the readings of what it reads), for its column lineage
+to be worked out: each column's lineage walks every reading, and the cost doubles with each level
+(on a four-core cloud machine, 1,024 readings take 0.3 s, 8,192 take 3.3 s and 190 MB, 16,384 take
+7 s and 300 MB, and a few levels more take minutes and gigabytes). Past it the statement's column
+lineage fails, naming the relation and the count."""
+MAX_CANONICAL = 20_000
+"""The longest canonical expression of one column printed in full."""
 
 
 def strip_templating(sql: str) -> str:
@@ -267,23 +411,240 @@ def table_key(table: exp.Table, default_catalog: str | None, default_db: str | N
 
 
 def relations_named(
-    sql: str, *, dialect: str | None = None, default_catalog: str | None = None, default_db: str | None = None
+    sql: str,
+    *,
+    dialect: str | None = None,
+    default_catalog: str | None = None,
+    default_db: str | None = None,
+    base: str = '',
 ) -> list[str]:
     """The keys of the relations ``sql`` names, as :func:`analyse` reads them, or none if it does
     not parse. Only these relations' columns can change what the analysis finds."""
     try:
-        statements = sqlglot.parse(sql, dialect=Dialect.get_or_raise(dialect))
+        resolved = Dialect.get_or_raise(dialect)
+        statements = sqlglot.parse(sql, dialect=resolved)
     except PARSE_ERRORS:
         return []
-    return sorted(
-        {
-            table_key(table, default_catalog, default_db)
-            for statement in statements
-            if statement is not None
-            for table in statement.find_all(exp.Table)
-            if table.name
-        }
-    )
+    found: set[str] = set()
+    for statement in statements:
+        if statement is None:
+            continue
+        found.update(files_as_relations(statement, resolved, base))
+        found.update(
+            table_key(t, default_catalog, default_db) for t in statement.find_all(exp.Table) if t.name
+        )
+    return sorted(found)
+
+
+# The table functions that read files, by the format of the files they read.
+_FILE_READERS = {
+    'read_parquet': 'parquet',
+    'parquet_scan': 'parquet',
+    'read_csv': 'csv',
+    'read_csv_auto': 'csv',
+    'read_json': 'json',
+    'read_json_auto': 'json',
+    'read_ndjson': 'json',
+    'read_ndjson_auto': 'json',
+}
+# The options of a read that leave its columns those of its first file, and those that give them.
+_PLAIN_OPTIONS = frozenset(
+    {
+        'header',
+        'delim',
+        'sep',
+        'delimiter',
+        'columns',
+        'names',
+        'column_names',
+        'types',
+        'dtypes',
+        'quote',
+        'escape',
+        'nullstr',
+        'null_padding',
+        'ignore_errors',
+        'sample_size',
+        'dateformat',
+        'timestampformat',
+        'compression',
+        'encoding',
+        'new_line',
+        'parallel',
+        'binary_as_string',
+    }
+)
+_REMOTE = re.compile(r'^[a-z][a-z0-9+.-]*://|^[a-z]:[\\/]', re.IGNORECASE)
+_MAY_READ_FILES = re.compile(r'\b(?:' + '|'.join(_FILE_READERS) + r')\b', re.IGNORECASE)
+"""Text without which SQL reads no file, so most SQL is never parsed to look for one."""
+
+
+def may_read_files(sql: str) -> bool:
+    """Whether ``sql`` may read files by their path (see :func:`files_as_relations`)."""
+    return _MAY_READ_FILES.search(sql) is not None
+
+
+def files_read(sql: str, *, dialect: str | None = None, base: str = '') -> dict[str, dict[str, Any]]:
+    """The files ``sql`` reads by a literal path, by their relation key, as
+    :attr:`StatementLineage.files` holds them; none if it does not parse."""
+    if not may_read_files(sql):
+        return {}
+    try:
+        resolved = Dialect.get_or_raise(dialect)
+        statements = sqlglot.parse(sql, dialect=resolved)
+    except PARSE_ERRORS:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for statement in statements:
+        if statement is not None:
+            found.update(files_as_relations(statement, resolved, base))
+    return found
+
+
+def files_as_relations(tree: exp.Expr, dialect: DialectType, base: str = '') -> dict[str, dict[str, Any]]:
+    """Name each read of files by a literal path in ``tree`` as a relation of its own, in place,
+    and return what each is, by its key (:func:`konstruct.core.graph.file_key`): its ``format``,
+    its ``paths``, and the ``columns`` the call lists (``read_csv(..., columns={'a': 'INT'})``,
+    ``names=[...]``) with their types, empty where it gives none, ``complete`` when they are all
+    the files have, and a CSV reader's ``delimiter`` and ``header``.
+
+    A table function such as ``read_parquet('data/sales/*.parquet')``, DuckDB's ``read_csv`` and
+    ``read_json`` read files, whose rows are of no relation the warehouse has; named so, the
+    files are a relation like any other, and two queries that read the same files read the same
+    relation. Spark's ``parquet.`path``` stays a table, as it was named before. A path that is not a
+    literal (a parameter, or an expression computed when the query runs) is left as it is. A local
+    path relative to the folder ``base`` (a dbt project's, from the repository's root) is taken
+    from the repository's root, as the reader would find it from there."""
+    found: dict[str, dict[str, Any]] = {}
+    for table in list(tree.find_all(exp.Table)):
+        named = file_relation(table, dialect, base)
+        if named is None:
+            continue
+        key, read = named
+        found.setdefault(key, read)
+        _, fmt, last = key.split('.', 2)
+        table.set('this', exp.to_identifier(last, quoted=True))
+        table.set('db', exp.to_identifier(fmt))
+        table.set('catalog', exp.to_identifier('file'))
+    return found
+
+
+def file_relation(
+    table: exp.Table, dialect: DialectType, base: str = ''
+) -> tuple[str, dict[str, Any]] | None:
+    """The key of the files ``table`` reads by a literal path, and what they are (see
+    :func:`files_as_relations`), or None where it reads none."""
+    read = _file_read(table, base)
+    return None if read is None else (file_key(read['format'], read['paths']), read)
+
+
+def _file_read(table: exp.Table, base: str) -> dict[str, Any] | None:
+    this = table.this
+    if not isinstance(this, exp.Func):
+        return None
+    name = this.name if isinstance(this, exp.Anonymous) else this.sql_name()
+    fmt = _FILE_READERS.get(name.lower())
+    if fmt is None:
+        return None
+    # An anonymous function's ``this`` is its name; a known reader's is its first argument.
+    first = None if isinstance(this, exp.Anonymous) else this.args.get('this')
+    arguments = [a for a in (first, *this.expressions) if isinstance(a, exp.Expr)]
+    if not arguments:
+        return None
+    paths = _literal_strings(arguments[0])
+    if not paths:
+        return None
+    read: dict[str, Any] = {
+        'format': fmt,
+        'paths': [_located(p, base) for p in paths],
+        'columns': [],
+        'complete': False,
+        'extra': False,
+    }
+    for option in arguments[1:]:
+        if not isinstance(option, (exp.EQ, exp.PropertyEQ)):
+            continue
+        named, value = option.this.name.lower(), option.expression
+        # An option that adds columns (a partition key, the file's name) or takes them from every
+        # file makes the call's columns more than the first file's.
+        if named not in _PLAIN_OPTIONS:
+            read['extra'] = True
+        # DuckDB computes an option that is not a literal of the form it expects, so what it gives
+        # the columns is not known: the read is not plain.
+        if named == 'columns':
+            if isinstance(value, exp.Struct) and all(
+                isinstance(p, exp.PropertyEQ) for p in value.expressions
+            ):
+                read['columns'] = [
+                    [p.this.name, p.expression.name if isinstance(p.expression, exp.Literal) else '']
+                    for p in value.expressions
+                ]
+                read['complete'] = True
+            else:
+                read['extra'] = True
+        elif named in ('names', 'column_names'):
+            listed = _literal_strings(value)
+            if not listed:
+                read['extra'] = True
+            elif not read['complete']:
+                read['columns'] = [[n, ''] for n in listed]
+        elif fmt == 'csv' and named in ('delim', 'sep', 'delimiter'):
+            if isinstance(value, exp.Literal):
+                read['delimiter'] = value.name
+            else:
+                read['extra'] = True
+        elif fmt == 'csv' and named == 'header':
+            if isinstance(value, exp.Boolean):
+                read['header'] = bool(value.this)
+            else:
+                read['extra'] = True
+    return read
+
+
+def plain_read(read: Mapping[str, Any]) -> bool:
+    """Whether a read of files (as :func:`files_as_relations` describes it) leaves their columns
+    those of the first file: it lists none, takes none from every file or adds none (a partition
+    key, the file's name), and reads the first record of a CSV file as names, by the delimiter the
+    record suggests."""
+    return not (read['columns'] or read['extra'] or 'delimiter' in read or not read.get('header', True))
+
+
+def _literal_strings(node: exp.Expr) -> list[str]:
+    """The strings of a string literal, or of an array of them; none for anything else, or for a
+    template left unrendered."""
+    items = node.expressions if isinstance(node, exp.Array) else [node]
+    if not items or not all(isinstance(i, exp.Literal) and i.is_string and i.name for i in items):
+        return []
+    texts = [i.name for i in items]
+    return [] if any(PLACEHOLDER in t or '{{' in t or '{%' in t for t in texts) else texts
+
+
+def is_local_path(path: str) -> bool:
+    """Whether ``path`` names files under the repository's root: not a URL, an absolute path, one
+    from the home folder, with a drive or backslash, or that leaves the root."""
+    return bool(path) and not path.startswith(('/', '~', '..')) and ':' not in path and '\\' not in path
+
+
+def _located(path: str, base: str) -> str:
+    """``path`` from the repository's root where it is local and relative to ``base``, and as it
+    is otherwise (a URL, an absolute path, a path from the home folder)."""
+    if _REMOTE.match(path) or path.startswith(('~', '\\')):
+        return path
+    if path.startswith('/'):
+        # ``//a//b`` is ``/a/b`` to every file system that matters here, so one key names the files.
+        return '/' + '/'.join(part for part in path.split('/') if part)
+    joined = posixpath.normpath(posixpath.join(base, path.replace('\\', '/')))
+    return '' if joined == '.' else joined
+
+
+def _unnamed_as_empty_string(tree: exp.Expr) -> None:
+    """Read a column named by a quoted name with no characters as the empty string: no dialect
+    accepts such a name, and BigQuery writes the empty string so (``nullif(a, "")``), which a
+    project read with no adapter known parses as a name."""
+    for column in list(tree.find_all(exp.Column)):
+        name = column.this
+        if not column.table and isinstance(name, exp.Identifier) and name.quoted and name.this == '':
+            column.replace(exp.Literal.string(''))
 
 
 def analyse(
@@ -295,13 +656,16 @@ def analyse(
     default_db: str | None = None,
     target: str | None = None,
     guessed: Collection[str] = (),
+    base: str = '',
 ) -> list[StatementLineage]:
     """Analyse every statement in ``sql``.
 
     ``target`` names the relation a bare SELECT writes (a dbt model's relation). Relations
     created by earlier statements become part of the schema for later ones. ``guessed`` names the
     relations of ``schema`` whose columns are only those other queries were seen to read: they place
-    a column, but are not taken to be all the columns the relation has.
+    a column, but are not taken to be all the columns the relation has. Files read by a literal
+    path are relations of their own (see :func:`files_as_relations`), a local path relative to the
+    folder ``base`` from the repository's root; the columns a read lists are theirs.
     """
     known: dict[str, dict[str, str]] = {k: dict(v) for k, v in (schema or {}).items()}
     partial = {key.lower() for key in guessed}
@@ -311,13 +675,42 @@ def analyse(
     try:
         statements = [s for s in sqlglot.parse(sql, dialect=resolved) if s is not None]
     except PARSE_ERRORS as error:
-        return [StatementLineage(kind='unparsed', target=target, errors=[_first_line(error)])]
+        return [
+            StatementLineage(
+                kind='unparsed', target=target, errors=[f'{UNPARSED} {parse_problem(error, sql, dialect)}']
+            )
+        ]
+    if dialect is None:
+        # With no dialect known (a dbt project read from its files, with no adapter), a
+        # truncation may be written either way round; the column it reads is the one truncated.
+        statements = [date_part_last(s) for s in statements]
+    for statement in statements:
+        _unnamed_as_empty_string(statement)
 
     results: list[StatementLineage] = []
     for statement in statements:
+        files = files_as_relations(statement, resolved, base)
+        # A call's own list of columns is the columns of that call alone, whatever the files hold.
+        before = {k: (known.get(k), k in partial) for k, read in files.items() if read['columns']}
+        for key, read in files.items():
+            if read['columns']:
+                known[key] = {name: dtype or 'UNKNOWN' for name, dtype in read['columns']}
+                if read['complete']:
+                    partial.discard(key)
+                else:
+                    partial.add(key)
         result = _analyse_statement(statement, resolved, known, partial, default_catalog, default_db, target)
+        for key, (kept, was_partial) in before.items():
+            if kept is None:
+                known.pop(key, None)
+            else:
+                known[key] = kept
+            partial.discard(key)
+            if was_partial:
+                partial.add(key)
         if result is None:
             continue
+        result.files = {k: read for k, read in files.items() if k in result.reads or k == result.target}
         if result.target and result.columns and (result.target not in known or result.target in partial):
             known[result.target] = dict.fromkeys(result.columns, 'UNKNOWN')
             partial.discard(result.target)
@@ -325,7 +718,76 @@ def analyse(
     return results
 
 
-def _first_line(error: Exception) -> str:
+_MISSING_KEYWORD = re.compile(r"^Required keyword: '\w+' missing for <class '[\w.]*?(\w+)'>$")
+_TOKENISING = re.compile(
+    r'^(?:Missing (?P<missing>\S+)|(?P<numeric>Numeric string)[^:]*) from \d+:(?P<at>\d+)$'
+)
+"""What sqlglot's tokenizer says stopped it, and where in the SQL, counted in characters."""
+
+
+def parse_problem(error: Exception, sql: str, dialect: str | None) -> str:
+    """Where ``sql`` fails to parse, in words: the line, the column, the dialect and, where it names
+    nothing of the parser's own, the reason (``at line 63, column 29 (dialect bigquery): Expected
+    AS after CAST``; ``could not tokenise it, as the ' there is never closed``). Neither the
+    parser's classes nor the SQL around the error are shown: the SQL can hold a password, and its
+    text would be written to REPORT.md."""
+    line: int | None = None
+    column: int | None = None
+    reason = ''
+    if isinstance(error, TokenError):
+        cause = _TOKENISING.match(str(error.__context__ or ''))
+        at: int | None = int(cause['at']) if cause else None
+        if at is None and error.start is not None and error.end is not None:
+            at = (error.start + error.end) // 2
+        if at is not None and sql:
+            at = min(at, len(sql))
+            line = sql.count('\n', 0, at) + 1
+            column = at - sql.rfind('\n', 0, at) if cause else None
+        reason = 'could not tokenise it'
+        if cause and cause['missing']:
+            reason += f', as the {cause["missing"]} there is never closed'
+        elif cause:
+            reason += ', as a number there holds a character its base does not allow'
+    elif isinstance(error, ParseError) and error.errors:
+        first = error.errors[0]
+        line = first.get('line') if isinstance(first.get('line'), int) else None
+        column = first.get('col') if isinstance(first.get('col'), int) and line else None
+        reason = str(first.get('description') or '').strip()
+        missing = _MISSING_KEYWORD.match(reason)
+        if missing:
+            reason = f'{missing[1].upper()} is missing a required part'
+        elif '<' in reason or 'sqlglot' in reason or '\n' in reason:
+            reason = ''
+    where = f'at line {line}{f", column {column}" if column else ""} ' if line else ''
+    return f'{where}(dialect {dialect or "not set"})' + (f': {reason}' if reason else '')
+
+
+_QUOTED_QUERY = re.compile(r'\b(?:SELECT|WITH)\b')
+"""Where sqlglot's message of a failed lineage begins to quote the query, which it writes in upper
+case (``... with index 14 in query: SELECT ...``)."""
+
+
+def lineage_problem(error: Exception) -> str:
+    """Why column lineage failed, from the first line of ``error``, without the query some of
+    sqlglot's messages quote whole: the SQL can hold a password, and its text would be written to
+    REPORT.md (``Cannot find column's source with index 14 in the query``)."""
+    text = _first_line(error)
+    quoted = _QUOTED_QUERY.search(text)
+    if quoted is None:
+        return text
+    head = re.sub(r'\s+in(?:\s+query)?$', '', text[: quoted.start()].rstrip(' :('))
+    return f'{head} in the query' if head else 'the query could not be read'
+
+
+def _first_line(error: Exception, sql: str = '') -> str:
+    """The first line of an error's message, which is what a problem shows of it. sqlglot's
+    tokenizer quotes the hundred characters around where it stopped, which can hold a password
+    and would be written to REPORT.md, so its error gives the line of ``sql`` instead."""
+    if isinstance(error, TokenError):
+        if error.start is None or error.end is None or not sql:
+            return 'Error tokenizing the SQL'
+        line = sql.count('\n', 0, (error.start + error.end) // 2) + 1
+        return f'Error tokenizing the SQL near line {line}'
     text = str(error).strip()
     return text.splitlines()[0] if text else type(error).__name__
 
@@ -403,7 +865,7 @@ def _analyse_statement(
         RecursionError,
         AssertionError,
     ) as error:
-        result.errors.append(f'{LINEAGE_FAILED}: {_first_line(error)}')
+        result.errors.append(f'{LINEAGE_FAILED}: {lineage_problem(error)}')
     return result
 
 
@@ -417,6 +879,22 @@ def _column_lineage(
     out_names: list[str] | None,
     result: StatementLineage,
 ) -> None:
+    # The columns the SQL names itself, before qualify expands its stars into columns of the
+    # relations as the schema has them, which a changed relation no longer has.
+    for column in query.find_all(exp.Column):
+        column.meta[_WRITTEN] = True
+    # A column a star leaves out, renames or replaces is named too, though it is selected by name
+    # nowhere once the star is expanded: ``SELECT * EXCLUDE (total)`` fails without total.
+    spared: list[tuple[exp.Select, str | None, list[str]]] = []
+    for star in query.find_all(exp.Star):
+        names = [
+            *(c.name for c in star.args.get('except_') or [] if isinstance(c, exp.Column)),
+            *(r.this.name for r in star.args.get('rename') or [] if isinstance(r, exp.Alias)),
+            *(r.alias for r in star.args.get('replace') or [] if isinstance(r, exp.Alias)),
+        ]
+        select = star.find_ancestor(exp.Select)
+        if names and select is not None:
+            spared.append((select, star.parent.table if isinstance(star.parent, exp.Column) else None, names))
     # Names match whatever their case, as in the schema: Snowflake would fold the query's unquoted
     # names to upper case and keep its quoted ones as written.
     dialect = case_insensitive(dialect)
@@ -475,6 +953,12 @@ def _column_lineage(
     # parses that name again as SQL, so a name such as "a;b" reads as two statements and sqlglot
     # raises a TypeError rather than one of its own errors. Only the call is guarded, so that a
     # TypeError in Konstruct's own code below still raises.
+    for join in query.find_all(exp.Join):
+        if join.args.get('using'):
+            join.meta[_USING] = True
+    for select in query.find_all(exp.Select):
+        if any(isinstance(item, exp.Star) for item in select.expressions):
+            select.meta[_STARRED] = True
     try:
         qualified = qualify(query, **qualify_kwargs)
     except TypeError as error:
@@ -486,6 +970,16 @@ def _column_lineage(
     for inner in scope.traverse():
         _spell_out_group_by_all(inner.expression)
         _select_through_laterals(inner)
+        _using_after_commas(inner, schema)
+    result.macros = _unnamed_macros(scope, dialect)
+    counts = Readings(scope, Canonical(dialect, default_catalog, default_db).key).counts()
+    most = max(counts.items(), key=lambda item: (item[1], item[0]), default=None)
+    if most is not None and most[1] > MAX_READINGS:
+        result.errors.append(
+            f'{LINEAGE_FAILED}: reads {most[0]} {most[1]:,} times through CTEs referenced more than once '
+            f'(more than {MAX_READINGS:,})'
+        )
+        return
 
     # trim_selects only tidies node labels, at the cost of copying the query for every node.
     nodes = lineage(
@@ -511,9 +1005,14 @@ def _column_lineage(
         result.errors.append(f'{STAR_UNKNOWN}: ' + ', '.join(sorted(set(star_tables))))
 
     tracer = _Tracer(dialect)
-    result.references = _references(
-        scope, _Sources(scope), tracer, dialect, schema, default_catalog, default_db
-    )
+    owners = _Sources(scope)
+    made = _made_rows(scope)
+    result.references = _references(scope, owners, tracer, dialect, schema, default_catalog, default_db, made)
+    result.columns_read = _columns_read(scope, owners, default_catalog, default_db)
+    if spared:
+        result.columns_read = sorted(
+            {*result.columns_read, *_spared(scope, spared, tracer, schema, default_catalog, default_db)}
+        )
     canon = Canonical(dialect, default_catalog, default_db)
     canon.tracer, canon.schema = tracer, schema
     canon.prepare(scope)
@@ -526,11 +1025,81 @@ def _column_lineage(
         return table_key(table, default_catalog, default_db)
 
     scopes = _scopes(scope, lambda table, _: key(table))
-    result.conditions = canon.conditions(scope, schema, scopes)
+    result.conditions = canon.conditions(scope, schema, scopes, made)
     if canon.repeated:
         scopes = _named_readings(canon, scope, key, result)
     result.nullable, result.read_before, result.star_reads = scopes.nullable, scopes.read_before, scopes.stars
+    _keyed_joins(canon, scope, nodes, out_names, result)
     _claims(canon, nodes, out_names, result)
+    result.makes_rows = any(made.values())
+
+
+UNNAMED = re.compile(r'_col_\d+')
+"""The name sqlglot gives a selected expression the SQL leaves unnamed."""
+
+
+def _unnamed_macros(root: Scope, dialect: DialectType) -> list[str]:
+    """The select items of every query under ``root`` that the SQL leaves unnamed and that call
+    :data:`MACRO` (see :attr:`StatementLineage.macros`)."""
+    return [
+        item.this.sql(dialect=dialect, comments=False)
+        for inner in root.traverse()
+        if isinstance(inner.expression, exp.Select)
+        for item in inner.expression.selects
+        if isinstance(item, exp.Alias)
+        and UNNAMED.fullmatch(item.alias)
+        and any(call.name.upper() == MACRO for call in item.find_all(exp.Anonymous))
+    ]
+
+
+def _made_rows(root: Scope) -> dict[int, list[exp.Expr]]:
+    """The calls of a set-returning function each SELECT of the statement selects (see
+    :func:`set_returning`), by the query's id: found once for the conditions, the references and
+    :attr:`StatementLineage.makes_rows`, as a walk of every column each time costs."""
+    return {
+        id(inner.expression): [call for item in inner.expression.selects for call in set_returning(item)]
+        for inner in root.traverse()
+        if isinstance(inner.expression, exp.Select)
+    }
+
+
+class Readings:
+    """How many times a statement reads each relation: once for each place that names it, times
+    the readings of the query it is in, where a CTE is read once for each reference to it. Linear
+    in the statement's scopes, so it bounds the work before any column's lineage walks them."""
+
+    def __init__(self, root: Scope, key: Callable[[exp.Table], str]) -> None:
+        self.referrers: dict[int, list[Scope]] = defaultdict(list)
+        self.references: dict[int, int] = {}  # by the id of each reference to a CTE, the CTE's scope
+        self.tables: dict[int, tuple[exp.Table, Scope]] = {}
+        for scope in root.traverse():
+            for table, source in scope.selected_sources.values():
+                if isinstance(source, Scope) and source.is_cte and isinstance(table, exp.Table):
+                    self.referrers[id(source)].append(scope)
+                    self.references[id(table)] = id(source)
+            for source in scope.sources.values():
+                if isinstance(source, exp.Table) and isinstance(source.this, (exp.Identifier, exp.Func)):
+                    self.tables.setdefault(id(source), (source, scope))
+        self.keys = {i: key(t) for i, (t, _) in self.tables.items()}
+        self.reach: dict[int, int] = {}
+
+    def reached(self, scope: Scope) -> int:
+        """How many times the statement reads the rows of ``scope``."""
+        reach = self.reach
+        if id(scope) not in reach:
+            reach[id(scope)] = 1  # a recursive CTE reads itself
+            if scope.is_cte:
+                reach[id(scope)] = sum(self.reached(r) for r in self.referrers.get(id(scope), [])) or 1
+            elif scope.parent is not None:
+                reach[id(scope)] = self.reached(scope.parent)
+        return reach[id(scope)]
+
+    def counts(self) -> Counter[str]:
+        """The readings of each relation, by its key."""
+        totals: Counter[str] = Counter()
+        for i, (_, scope) in self.tables.items():
+            totals[self.keys[i]] += self.reached(scope)
+        return totals
 
 
 def _named_readings(
@@ -598,10 +1167,14 @@ def _claims(
 ) -> None:
     """What the statement shows of each output column's rows, in its conditions as printed, readings
     named: which conditions hold on every source row (``row_conditions``), whether it aggregates
-    rows or computes a window over them, and the one reading of a table it is read from, if one."""
+    rows or computes a window over them, and the one reading of a table it is read from, if one.
+    A left join that reads each row once (``keyed_joins``) shapes the columns that do not read it
+    only by its keys, however many rows they count."""
     rename = canon.rename if canon.repeated else (lambda text: text)
     position = {text: i for i, text in enumerate(result.conditions)}
+    keyed = [(join['columns'], set(join['conditions']) - set(join['keys'])) for join in result.keyed_joins]
     memo: dict[int, tuple[frozenset[str], bool]] = {}
+    shaping: dict[int, frozenset[str]] = {}
     for index, (name, node) in enumerate(nodes.items()):
         if name == '*':
             continue
@@ -611,6 +1184,15 @@ def _claims(
             result.row_conditions[out_name] = sorted(
                 i for text in held if (i := position.get(rename(text))) is not None
             )
+            shaped = {
+                i
+                for text in _shaped_by(node, canon, shaping, frozenset())
+                if (i := position.get(rename(text))) is not None
+            }
+            for columns, values in keyed:
+                if out_name not in columns:
+                    shaped -= values
+            result.shaped_by[out_name] = sorted(shaped)
         if aggregated:
             result.aggregated.append(out_name)
         read = canon.read_from(node, '')
@@ -618,6 +1200,287 @@ def _claims(
             [reading] = read
             if reading[0] != '*':
                 result.readings[out_name] = canon.reading_name(reading)
+
+
+SET_RETURNING: tuple[type[exp.Expr], ...] = (
+    exp.Explode,
+    exp.ExplodeOuter,
+    exp.Posexplode,
+    exp.Inline,
+    exp.GenerateSeries,
+    exp.Unnest,
+    exp.Stack,
+)
+"""Projections that return several rows for each input row."""
+SET_RETURNING_NAMES = frozenset(
+    {
+        'unnest',
+        'explode',
+        'explode_outer',
+        'posexplode',
+        'posexplode_outer',
+        'inline',
+        'inline_outer',
+        'generate_series',
+        'generate_subscripts',
+        'json_array_elements',
+        'json_array_elements_text',
+        'jsonb_array_elements',
+        'jsonb_array_elements_text',
+        'json_each',
+        'json_each_text',
+        'jsonb_each',
+        'jsonb_each_text',
+        'json_object_keys',
+        'jsonb_object_keys',
+        'json_to_recordset',
+        'jsonb_to_recordset',
+        'json_populate_recordset',
+        'jsonb_populate_recordset',
+        'jsonb_path_query',
+        'regexp_matches',
+        'regexp_split_to_table',
+        'string_to_table',
+        'flatten',
+        'stack',
+    }
+)
+"""The functions sqlglot does not know that do so too, by name."""
+
+
+def set_returning(expression: exp.Expr) -> Iterator[exp.Expr]:
+    """The calls of a set-returning function (:data:`SET_RETURNING`, :data:`SET_RETURNING_NAMES`) in
+    ``expression`` outside a subquery, each outermost one once."""
+    for node in expression.find_all(*SET_RETURNING, exp.Anonymous):
+        if _returns_set(node) and not _held(node, expression, _returns_set):
+            yield node
+
+
+def _returns_set(node: exp.Expr) -> bool:
+    return isinstance(node, SET_RETURNING) or (
+        isinstance(node, exp.Anonymous) and str(node.this).lower() in SET_RETURNING_NAMES
+    )
+
+
+def calls(expression: exp.Expr, classes: tuple[type[exp.Expr], ...], names: frozenset[str]) -> bool:
+    """Whether ``expression`` calls one of ``classes``, or a function sqlglot does not know by one of
+    ``names``, outside a subquery."""
+    return any(
+        (isinstance(node, classes) or str(node.this).lower() in names) and not _held(node, expression, _no)
+        for node in expression.find_all(*classes, exp.Anonymous)
+    )
+
+
+def _held(node: exp.Expr, expression: exp.Expr, by: Callable[[exp.Expr], bool]) -> bool:
+    """Whether a subquery inside ``expression``, or ``expression`` or a node between them that ``by``
+    accepts, holds ``node``. Asking from the few nodes a search finds, rather than pruning a walk at
+    each node, keeps the search over every node in sqlglot's compiled code."""
+    while node is not expression and node.parent is not None:
+        node = node.parent
+        if by(node) or (node is not expression and isinstance(node, (exp.Subquery, exp.Select))):
+            return True
+    return False
+
+
+def _no(node: exp.Expr) -> bool:
+    return False
+
+
+def _keyed_joins(
+    canon: Canonical,
+    root: Scope,
+    nodes: Mapping[str, LineageNode],
+    out_names: list[str] | None,
+    result: StatementLineage,
+) -> None:
+    """Record the statement's left joins that keep every row of their left side once, whatever the
+    joined query's own conditions (``keyed_joins``): of a CTE or subquery read once, grouped by
+    columns it outputs as they are, each set equal by the ON to something of the other side, so it
+    holds at most one row for each row it is joined to. Its conditions then decide only the values
+    of the columns read from it. A join is not recorded where a condition outside the joined query
+    reads its values (a filter on whether a row was found, a later join on one of its columns, a
+    grouping or DISTINCT over them), where a query outside it makes rows with a set-returning
+    function, or where the statement's columns are not all known (an unexpanded star): each would
+    let the joined query's rows decide the statement's."""
+    if '*' in nodes or not result.conditions:
+        return
+    readings = Readings(root, canon.key)
+    scopes = list(root.traverse())
+    rename = canon.rename if canon.repeated else (lambda text: text)
+    position = {text: i for i, text in enumerate(result.conditions)}
+    unread = set(result.conditions) - {rename(t) for t in canon.origins}
+    for scope in scopes:
+        select = scope.expression
+        if not isinstance(select, exp.Select):
+            continue
+        for join in select.args.get('joins') or []:
+            alias = join.this.alias_or_name
+            selected = scope.selected_sources.get(alias)
+            inner = selected[1] if selected else None
+            on = join.args.get('on')
+            if (
+                (join.side or '').upper() != 'LEFT'
+                or (join.kind or '').upper() not in ('', 'OUTER')
+                or join.args.get('using')
+                or join.args.get('method')
+                or not isinstance(inner, Scope)
+                or not isinstance(on, exp.Expr)
+                or readings.reached(inner) != 1
+                or readings.reached(scope) != 1
+                or not _kept_whole(scope, readings)
+            ):
+                continue
+            keys = _output_keys(inner)
+            equated = _equated(on, alias)
+            if not keys or not all(names & equated for names in keys):
+                continue
+            inside = _inside(scopes, inner, readings)
+            if any(
+                id(s) not in inside
+                and isinstance(s.expression, exp.Select)
+                and any(calls(item, SET_RETURNING, SET_RETURNING_NAMES) for item in s.expression.selects)
+                for s in scopes
+            ):
+                continue
+            ids = {id(s.expression) for s in scopes if id(s) in inside}
+            reads = canon._readings_in(inner, '')
+            named = [canon.names.get(r, r) for r in reads]
+            kept: set[str] = set()
+            group: set[str] = set()
+            ons: set[str] = set()
+            outside: set[str] = set()
+            for text, origins in canon.origins.items():
+                if all(query in ids for query, _ in origins):
+                    kept.add(text)
+                    if (id(inner.expression), 'GROUP BY') in origins:
+                        group.add(text)
+                elif origins == {(id(select), id(join))}:
+                    kept.add(text)
+                    ons.add(text)
+                elif any(_names(text, r) for r in reads):
+                    break
+                else:
+                    outside.add(rename(text))
+            else:
+                if not reads or not group or not ons or any(_names(t, r) for t in unread for r in named):
+                    continue
+                columns = [
+                    (out_names[index] if out_names else name).lower()
+                    for index, (name, node) in enumerate(nodes.items())
+                    if any(id(n.source) in ids for n in node.walk())
+                ]
+                at = {position[rename(t)] for t in kept if rename(t) not in outside}
+                result.keyed_joins.append(
+                    {
+                        'conditions': sorted(at),
+                        'keys': sorted(position[rename(t)] for t in group | ons if position[rename(t)] in at),
+                        'columns': sorted(columns),
+                    }
+                )
+
+
+def _output_keys(scope: Scope) -> list[set[str]]:
+    """For a query grouped only by columns, without ROLLUP, CUBE or GROUPING SETS, and making no
+    rows with a set-returning function: for each column it is grouped by, the names it outputs that
+    column under as it is. Empty when it is not so grouped, or a column it is grouped by is not
+    output as it is (``parent_id % 2 AS parent_id`` for ``GROUP BY parent_id``)."""
+    select = scope.expression
+    group = select.args.get('group') if isinstance(select, exp.Select) else None
+    if (
+        not isinstance(select, exp.Select)
+        or not isinstance(group, exp.Group)
+        or not group.expressions
+        # ``WITH ROLLUP``, ``WITH CUBE`` and ClickHouse's ``WITH TOTALS`` are of the grouping, not
+        # its keys; ``ROLLUP (a)``, ``CUBE (a)`` and ``GROUPING SETS`` are keys no column is.
+        or any(group.args.get(k) for k in ('rollup', 'cube', 'totals'))
+        or any(calls(item, SET_RETURNING, SET_RETURNING_NAMES) for item in select.selects)
+    ):
+        return []
+    outputs = [(item.alias_or_name.lower(), item.unalias()) for item in select.selects]
+    if len({name for name, _ in outputs}) != len(outputs):
+        return []
+    found = []
+    for key in group.expressions:
+        names = {
+            name
+            for name, item in outputs
+            if isinstance(key, exp.Column)
+            and isinstance(item, exp.Column)
+            and item.name.lower() == key.name.lower()
+            and item.table.lower() == key.table.lower()
+        }
+        if not names:
+            return []
+        found.append(names)
+    return found
+
+
+def _equated(on: exp.Expr, alias: str) -> set[str]:
+    """The names of the columns of ``alias`` that a conjunct of the join condition ``on`` sets equal
+    to a column of another relation, both as they are or both cast alike to text of no set length.
+    Any other comparison may match two keys of ``alias`` to one row: a collation (``COLLATE
+    NOCASE``), a cast to a number (``'1'`` and ``'01'``), or a computed value. Two columns of
+    different types are compared as one type, which the SQL alone does not tell."""
+    found = set()
+    for part in split_conjuncts(on):
+        if not isinstance(part, exp.EQ):
+            continue
+        sides = (part.this, part.expression)
+        if all(isinstance(side, exp.Cast) and keeps_text(side.args.get('to')) for side in sides):
+            if sides[0].args['to'] != sides[1].args['to']:
+                continue
+            sides = (sides[0].this, sides[1].this)
+        for mine, theirs in (sides, sides[::-1]):
+            if (
+                isinstance(mine, exp.Column)
+                and isinstance(theirs, exp.Column)
+                and mine.table == alias
+                and theirs.table != alias
+            ):
+                found.add(mine.name.lower())
+    return found
+
+
+def _kept_whole(scope: Scope, readings: Readings) -> bool:
+    """Whether the rows ``scope`` returns reach the statement each as many times as it returns
+    them: no query they pass through on the way, the set operation it is a branch of, the query it
+    is a subquery of or a query that reads it as a CTE, up to the statement, is a set operation
+    other than UNION ALL, which merges or matches rows alike, so their values decide which are kept."""
+    pending, seen = [scope], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        query = current.expression
+        if isinstance(query, exp.SetOperation) and (
+            not isinstance(query, exp.Union) or query.args.get('distinct') is not False
+        ):
+            return False
+        if current.is_cte:
+            pending += readings.referrers.get(id(current), [])
+        elif current.parent is not None:
+            pending.append(current.parent)
+    return True
+
+
+def _inside(scopes: list[Scope], inner: Scope, readings: Readings) -> set[int]:
+    """The ids of ``inner`` and of the scopes whose rows reach the statement only through it: its
+    subqueries and set operation branches, and the CTEs only those read."""
+    inside = {id(inner)}
+    grown = True
+    while grown:
+        grown = False
+        for scope in scopes:
+            referrers = readings.referrers.get(id(scope))
+            if id(scope) not in inside and (
+                (referrers and all(id(r) in inside for r in referrers))
+                if scope.is_cte
+                else scope.parent is not None and id(scope.parent) in inside
+            ):
+                inside.add(id(scope))
+                grown = True
+    return inside
 
 
 _AFTER_AGGREGATING = (
@@ -632,6 +1495,195 @@ _AFTER_AGGREGATING = (
     'INTERSECT',
 )
 """Conditions that apply after a query aggregates or computes its windows, to the rows it returns."""
+
+
+_COUNTED = ('LIMIT', 'OFFSET')
+"""Conditions that leave a number of rows that follows from the number they see, whichever rows."""
+
+
+def _one_row(query: exp.Expr) -> bool:
+    """Whether ``query`` aggregates with no GROUP BY, HAVING or QUALIFY, so gives one row however
+    many it reads."""
+    return (
+        isinstance(query, exp.Select)
+        and not any(query.args.get(key) for key in ('group', 'having', 'qualify'))
+        and any(
+            isinstance(node, exp.AggFunc)
+            for item in query.selects
+            for node in item.walk(prune=lambda n: isinstance(n, (exp.Window, exp.Query)))
+        )
+    )
+
+
+_SPARED_BY_REPEATS = (
+    exp.Max,
+    exp.Min,
+    exp.AnyValue,
+    exp.ArgMax,
+    exp.ArgMin,
+    exp.LogicalAnd,
+    exp.LogicalOr,
+    exp.BitwiseAndAgg,
+    exp.BitwiseOrAgg,
+    exp.ApproxDistinct,
+    exp.DenseRank,
+    exp.FirstValue,
+    exp.LastValue,
+)
+"""Aggregates and window functions whose value is the same however many times each row is read,
+as long as it is read once: over a frame that holds every reading of a row or none."""
+
+_COUNTING_CALLS = frozenset(
+    {
+        'PRODUCT',
+        'FSUM',
+        'SUMKAHAN',
+        'KAHAN_SUM',
+        'SUM_NO_OVERFLOW',
+        'FAVG',
+        'GEOMEAN',
+        'GEOMETRIC_MEAN',
+        'WEIGHTED_AVG',
+        'WAVG',
+        'ENTROPY',
+        'HISTOGRAM',
+        'HISTOGRAM_EXACT',
+        'RESERVOIR_QUANTILE',
+        'KURTOSIS_POP',
+        'MAD',
+    }
+)
+"""DuckDB aggregates that sqlglot reads as calls it does not know, whose value follows how many
+times each row is read, as that of ``SUM`` does."""
+
+
+def _counts_rows(expression: exp.Expr) -> bool | None:
+    """Whether the value of ``expression`` follows how many times each row it reads is read, as
+    ``SUM``, ``COUNT``, ``ROW_NUMBER`` and any window over a ``ROWS`` frame do; False if it
+    aggregates or computes a window whose value follows only which rows are read, as ``MAX``,
+    ``COUNT(DISTINCT ...)`` or ``DENSE_RANK`` do over every row or a ``RANGE`` or ``GROUPS``
+    frame, which holds each reading of a row or none of them; None if it does neither."""
+    found: bool | None = None
+    for node in expression.walk(prune=lambda n: isinstance(n, exp.Query)):
+        if isinstance(node, exp.Window):
+            spec = node.args.get('spec')
+            exclude = spec.args.get('exclude') if isinstance(spec, exp.WindowSpec) else None
+            if node.args.get('alias') or (
+                isinstance(spec, exp.WindowSpec)
+                and (
+                    str(spec.args.get('kind') or '').upper() == 'ROWS'
+                    or (isinstance(exclude, exp.Expr) and exclude.name.upper() == 'CURRENT ROW')
+                )
+            ):
+                return True  # a named window's frame is not here to read
+            found = False
+        elif isinstance(node, (exp.AggFunc, exp.RowNumber)):
+            spared = isinstance(node, _SPARED_BY_REPEATS) or isinstance(node.this, exp.Distinct)
+            # DuckDB's top-n forms, as MAX(x, 3), list a row once each time it is read.
+            if not spared or node.args.get('count'):
+                return True
+            found = False
+        elif isinstance(node, exp.Anonymous) and node.name.upper() in _COUNTING_CALLS:
+            return True
+    return found
+
+
+def _repeats_matter(scope: Scope, which: bool) -> bool:
+    """Whether which rows ``scope`` gives, or what they hold where they are read (``which``),
+    follows how many times each row it reads is read: through a LIMIT, OFFSET, sample or EXCEPT
+    ALL, a HAVING or QUALIFY that counts rows (:func:`_first_rows_kept`), or a value that counts
+    the rows it reads."""
+    query = scope.expression
+    if isinstance(query, exp.Except) and not query.args.get('distinct'):
+        return True
+    if any(query.args.get(key) for key in ('limit', 'offset', 'sample')):
+        return True
+    if any(
+        isinstance(clause := query.args.get(key), exp.Expr) and _counts_rows(_first_rows_kept(clause))
+        for key in ('having', 'qualify')
+    ):
+        return True
+    return which and isinstance(query, exp.Select) and any(_counts_rows(item) for item in query.selects)
+
+
+def _plain_left(join: exp.Join) -> bool:
+    """Whether ``join`` is a LEFT JOIN that keeps every row of the other side once for each row it
+    finds, or once where it finds none: not an ASOF, SEMI or ANTI join, nor one of a table function
+    or a LATERAL subquery."""
+    return (
+        (join.side or '').upper() == 'LEFT'
+        and (join.kind or '').upper() in ('', 'OUTER')
+        and not join.args.get('method')
+        and not isinstance(join.this, (exp.Unnest, exp.Lateral, exp.TableFromRows))
+    )
+
+
+def _aliases_read(parts: Iterable[Any]) -> set[str]:
+    """The aliases of the query around ``parts``, expressions or lists of them, that their columns
+    are read through: in a query within them, only those of the columns that none of its own
+    relations names, which it reads from the query around it, as a correlated subquery does."""
+    found: set[str] = set()
+    stack = [
+        (value, frozenset[str]())
+        for part in parts
+        for value in (part if isinstance(part, list) else [part])
+        if isinstance(value, exp.Expr)
+    ]
+    while stack:
+        node, own = stack.pop()
+        if isinstance(node, exp.Column):
+            if node.table not in own:
+                found.add(node.table)
+            continue
+        if isinstance(node, exp.Select):
+            sources = [node.args.get('from_'), *(node.args.get('joins') or [])]
+            own = own | {source.this.alias_or_name for source in sources if source is not None}
+        stack.extend((child, own) for child in node.iter_expressions())
+    return found
+
+
+def _clauses_read(query: exp.Expr, which: bool) -> set[str]:
+    """The aliases the clauses of ``query`` that decide which rows it gives read: each but its CTEs,
+    its joins, its ORDER BY (unless a DISTINCT ON picks rows by it) and, unless what its rows hold
+    is read (``which``), its select list."""
+    skipped = {'with', 'joins', 'expressions', 'order'}
+    if which:
+        skipped.discard('expressions')
+    distinct = query.args.get('distinct')
+    if isinstance(distinct, exp.Distinct) and distinct.args.get('on'):
+        skipped.discard('order')  # it picks the row of each key by the order
+    return _aliases_read(value for key, value in query.args.items() if key not in skipped)
+
+
+def _repeating_joins(scope: Scope, which: bool) -> dict[int, exp.Join]:
+    """The left joins of ``scope``, by the ``id`` of what each joins, that decide only how many
+    times each row of the other side is read: those of a relation, CTE or subquery whose columns
+    no other clause of the query reads, nor the ON of another such join that is read, nor, where
+    what its rows hold is read (``which``), its select list. Every row of the other side is read
+    once whatever the joined side gives."""
+    query = scope.expression
+    joins = [join for join in query.args.get('joins') or [] if _plain_left(join)]
+    if not joins:
+        return {}
+    if which and isinstance(query, exp.Select) and any(isinstance(item, exp.Star) for item in query.selects):
+        return {}  # a star reads every side
+    read = _clauses_read(query, which) | _aliases_read(
+        join for join in query.args.get('joins') or [] if join not in joins
+    )
+    # The ON of a left join whose side is read reads the sides it names in turn: which rows they
+    # give decides which rows that side gives.
+    ons = {
+        join.this.alias_or_name: _aliases_read([join.args.get('on'), join.args.get('using')])
+        for join in joins
+    }
+    stack = [alias for alias in read if alias in ons]
+    while stack:
+        for alias in ons.pop(stack.pop(), set()) - read:
+            read.add(alias)
+            stack.append(alias)
+    if '' in read:
+        return {}  # a column of no alias may be of any side
+    return {id(join.this): join for join in joins if join.this.alias_or_name not in read}
 
 
 def _row_conditions(
@@ -673,6 +1725,42 @@ def _row_conditions(
         result = (own(None), aggregates)
     memo[id(node)] = result
     return result
+
+
+def _shaped_by(
+    node: LineageNode, canon: Canonical, memo: dict[int, frozenset[str]], seen: frozenset[int]
+) -> frozenset[str]:
+    """The filters of every query a column's value is computed through that hold on any of its
+    inputs: each decides some of the rows the value is made from. Unlike
+    :func:`_row_conditions`, a filter on one input of two counts, and one below an aggregate too.
+    A value with no input, as ``COUNT(*)``, or one that counts the rows it reads, as ``SUM`` does,
+    is shaped by the rows its query reads (:meth:`Canonical.rows_read`); an aggregate or window
+    that follows only which rows it reads, as ``MAX`` does, by those that decide whether each is
+    read. A filter that reads a subquery brings the conditions that decide what the subquery gives
+    (:meth:`Canonical.beneath`)."""
+    if id(node) in memo:
+        return memo[id(node)]
+    if id(node) in seen:
+        return frozenset()  # a cycle: claim nothing
+    query = node.source if isinstance(node.source, exp.Query) else None
+    found: set[str] = set()
+    counts = (
+        _counts_rows(node.expression)
+        if node.downstream and isinstance(node.expression, exp.Expr)
+        else None
+        if node.downstream
+        else True
+    )
+    if query is not None and counts is not None:
+        rows = canon.rows_read(id(query))
+        found |= rows.whether | rows.times if counts else rows.whether
+    for child in node.downstream:
+        if query is not None:
+            held = canon.held(id(query), child, shaping=True)
+            found |= held | canon.beneath(id(query), held)
+        found |= _shaped_by(child, canon, memo, seen | {id(node)})
+    memo[id(node)] = frozenset(found)
+    return memo[id(node)]
 
 
 def _apart(theirs: Reading, ours: Reading) -> bool:
@@ -897,6 +1985,7 @@ def _name_unknown_columns(
         if not expandable(scope):
             for position in _positions(scope.expression):
                 position.replace(exp.Var(this=position.sql()))
+    output = _output_scopes(root) if root is not None else set()
     for scope in scopes:
         select = scope.expression
         if not isinstance(select, exp.Select):
@@ -904,7 +1993,8 @@ def _name_unknown_columns(
         # The scope's own columns, wherever they are in it: sqlglot leaves those in QUALIFY, and in
         # an ORDER BY that names a select item, out of the scope's columns.
         own = _own_columns(select)
-        for _, source in _star_sources(scope):
+        passed = [source for _, source in _star_sources(scope)] + _struct_star_sources(scope)
+        for source in passed if id(scope) in output else ():
             if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
                 key = table_key(source, default_catalog, default_db)
                 if key in listed and key not in known:
@@ -917,11 +2007,18 @@ def _name_unknown_columns(
                 # ROWNUM and a relation read as a record (BigQuery's `select t from t`) are not
                 # columns of the relation.
                 others = {name.lower()} | {p.lower() for p in dialect.PSEUDOCOLUMNS}
+                # An alias computed from the relation's column of its own name
+                # (``nullif(d, '')::date as d``) shows the relation has that column, which a name
+                # elsewhere in the query is read as, the column before the alias, as the warehouse
+                # reads it.
                 others |= {
                     item.alias.lower()
                     for item in select.selects
                     if isinstance(item, exp.Alias)
-                    and not (isinstance(item.this, exp.Column) and item.this.name == item.alias)
+                    and not any(
+                        not c.table and c.name.lower() == item.alias.lower()
+                        for c in item.this.find_all(exp.Column)
+                    )
                 }
                 # SQL looks a name up in the innermost scope first, so it is the subquery's relation's;
                 # it is reported where a relation of the outer query could have it too.
@@ -1232,13 +2329,54 @@ def _leaf_source(
     return ColumnSource(relation, '.'.join((column, *path)), transform)
 
 
-def _unexpanded_star_tables(scope: Scope) -> Iterator[exp.Table]:
-    for inner in scope.traverse():
-        if not isinstance(inner.expression, exp.Select) or not inner.expression.is_star:
+def _struct_star_sources(scope: Scope) -> list[exp.Table | Scope]:
+    """The relations whose every column a ``STRUCT(t.*)`` or ``STRUCT(*)`` in ``scope``'s select
+    list passes on, as fields of one column."""
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return []
+    found: list[exp.Table | Scope] = []
+    for item in select.selects:
+        for struct in item.find_all(exp.Struct):
+            for part in struct.expressions:
+                if isinstance(part, exp.Star):
+                    found.extend(source for _, source in scope.selected_sources.values())
+                elif isinstance(part, exp.Column) and _is_star(part) and part.table in scope.selected_sources:
+                    found.append(scope.selected_sources[part.table][1])
+    return found
+
+
+def _output_scopes(root: Scope) -> set[int]:
+    """The scopes, by ``id``, whose columns are the query's output: the query, the branches of a
+    union it is, each CTE or subquery a star of one of them passes on whole, whether as columns or
+    as the fields of a struct, and each subquery in one's select list (``array(select as struct *
+    ...)``). A star elsewhere reads columns the output names one by one, so whatever it reads, the
+    output's columns are known."""
+    found: set[int] = set()
+    stack = [root]
+    while stack:
+        scope = stack.pop()
+        if id(scope) in found:
             continue
-        for source in inner.sources.values():
-            if isinstance(source, exp.Table):
-                yield source
+        found.add(id(scope))
+        stack.extend(scope.set_operation_scopes)
+        stack.extend(source for _, source in _star_sources(scope) if isinstance(source, Scope))
+        stack.extend(source for source in _struct_star_sources(scope) if isinstance(source, Scope))
+        if isinstance(scope.expression, exp.Select):
+            listed = {id(node) for item in scope.expression.selects for node in item.walk()}
+            stack.extend(inner for inner in scope.subquery_scopes if id(inner.expression) in listed)
+    return found
+
+
+def _unexpanded_star_tables(scope: Scope) -> Iterator[exp.Table]:
+    """The tables a star that reaches the output (:func:`_output_scopes`) could not expand."""
+    output = _output_scopes(scope)
+    for inner in scope.traverse():
+        if id(inner) not in output or not isinstance(inner.expression, exp.Select):
+            continue
+        if inner.expression.is_star:
+            yield from (source for source in inner.sources.values() if isinstance(source, exp.Table))
+        yield from (source for source in _struct_star_sources(inner) if isinstance(source, exp.Table))
 
 
 class _Printed(NamedTuple):
@@ -1257,10 +2395,13 @@ for a relation the statement reads once. Two readings of one relation read diffe
 class _Where(NamedTuple):
     """Where a condition of a query holds: on its values read through the aliases ``only`` (every
     alias when None), and not on one read from another reading of a table than one of ``readings``,
-    those its filters' columns are read from, row for row."""
+    those its filters' columns are read from, row for row. It shapes the values read through the
+    aliases ``shapes`` (every alias when None), those of ``only`` and those found through them
+    (:func:`_ons_hold`)."""
 
     only: frozenset[str] | None
     readings: frozenset[Reading]
+    shapes: frozenset[str] | None
 
 
 def _filtered_columns(clause: _Clause) -> list[exp.Column]:
@@ -1278,21 +2419,217 @@ def _filtered_columns(clause: _Clause) -> list[exp.Column]:
     return found
 
 
-def _only(clause: _Clause) -> frozenset[str] | None:
-    """The aliases a clause's condition holds on the values of: the ON of an outer join holds only
-    on the side that can find no row, a LEFT JOIN's own alias, and on no side of a RIGHT or FULL
-    one. None for every alias."""
-    join = clause.join
-    if join is None:
-        return None
-    side = (join.side or '').upper()
-    return (
-        frozenset({join.this.alias_or_name})
-        if side == 'LEFT'
-        else frozenset()
-        if side in ('RIGHT', 'FULL')
-        else None
+def _join_groups(query: exp.Expr) -> list[tuple[exp.Expr, list[exp.Join]]]:
+    """The FROM of ``query`` and each comma of it, with the joins that join to the relation it
+    reads. A JOIN binds tighter than a comma: ``a, c RIGHT JOIN b ON q`` is ``a`` with every row of
+    ``c RIGHT JOIN b ON q``. A comma is a join of no kind, side or method, with no ON or USING;
+    where a comma binds as a JOIN does, sqlglot reads it as a CROSS JOIN, which joins to the
+    relations before it."""
+    start = query.args.get('from_')
+    groups: list[tuple[exp.Expr, list[exp.Join]]] = [(start, [])] if start else []
+    for join in query.args.get('joins') or []:
+        if not groups or not any(join.args.get(k) for k in ('kind', 'side', 'method', 'on', 'using')):
+            groups.append((join, []))
+        else:
+            groups[-1][1].append(join)
+    return groups
+
+
+def _using_after_commas(scope: Scope, schema: MappingSchema) -> None:
+    """Compare the columns of a USING after a comma with the relations after that comma, as a
+    JOIN binds tighter than a comma (:func:`_join_groups`): ``a, c JOIN b USING (id)`` is
+    ``c.id = b.id``. qualify writes a USING as an ON that compares the first relation of the whole
+    FROM that has the column, ``a.id = b.id``. A column an earlier USING since the comma joined is
+    the COALESCE of the relations it joined, as qualify writes it, and so is the column the query
+    names unqualified, which the USING merges: ``id`` is ``COALESCE(c.id, b.id)``, where qualify
+    wrote ``COALESCE(a.id, b.id)``. A column of a bare star keeps qualify's expansion."""
+    resolver: Resolver | None = None
+    first: set[str] = set()
+    merged: dict[str, list[list[str]]] = {}
+    for at, (start, joins) in enumerate(_join_groups(scope.expression)):
+        before = [str(start.this.alias_or_name)]
+        joined: dict[str, list[str]] = {}
+        for join in joins:
+            name = str(join.this.alias_or_name)
+            on = join.args.get('on')
+            if join.meta.get(_USING) and on is not None:
+                resolver = resolver or Resolver(scope, schema)
+                for equal in on.flatten() if isinstance(on, exp.And) else [on]:
+                    column = equal.expression
+                    if not isinstance(equal, exp.EQ) or not isinstance(column, exp.Column):
+                        continue
+                    if at == 0:
+                        first.add(column.name)
+                        continue
+                    tables = joined.get(column.name) or [
+                        next((t for t in before if column.name in resolver.get_source_columns(t)), before[-1])
+                    ]
+                    sides = [exp.column(column.name, table=t) for t in tables]
+                    equal.set('this', sides[0] if len(sides) == 1 else exp.func('coalesce', *sides))
+                    if not join.is_semi_or_anti_join:
+                        joined[column.name] = [*tables, name]
+                scope.clear_cache()
+            before.append(name)
+        for column_name, tables in joined.items():
+            merged.setdefault(column_name, []).append(tables)
+    select = scope.expression
+    # A name a USING merges in two places is ambiguous, and qualify's reading of it stays.
+    names = {n: groups[0] for n, groups in merged.items() if len(groups) == 1 and n not in first}
+    if not names:
+        return
+    starred = (
+        {id(n) for item in select.expressions for n in item.walk()} if select.meta.get(_STARRED) else set()
     )
+    for coalesce in list(select.find_all(exp.Coalesce)):
+        args = [coalesce.this, *coalesce.expressions]
+        name = args[0].name if isinstance(args[0], exp.Column) else ''
+        if (
+            name in names
+            and all(isinstance(a, exp.Column) and a.name == name and not a.meta.get(_WRITTEN) for a in args)
+            and coalesce.find_ancestor(exp.Select, exp.Join) is select
+            and id(coalesce) not in starred
+        ):
+            coalesce.replace(exp.func('coalesce', *(exp.column(name, table=t) for t in names[name])))
+            scope.clear_cache()
+
+
+def _first_relation(start: exp.Expr, joins: list[exp.Join]) -> str:
+    """The alias of the relation a group of :func:`_join_groups` starts from once its RIGHT JOINs
+    are written as LEFT JOINs: the one read FROM or after the comma, or the last a RIGHT JOIN
+    joins."""
+    kept = start.this.alias_or_name
+    for join in joins:
+        if (join.side or '').upper() == 'RIGHT':
+            kept = join.this.alias_or_name
+    return str(kept)
+
+
+def _drops_rows(join: exp.Join) -> bool:
+    """Whether ``join`` can drop a row of the relations before it for what the columns it reads
+    hold, NULL among them: an inner, CROSS, SEMI or ANTI join, or one of a table function, which
+    gives no row of an empty list. A LEFT, RIGHT or FULL JOIN keeps every row before it, or with a
+    RIGHT JOIN every row of what it joins."""
+    return not join.side or (join.kind or '').upper() in ('SEMI', 'ANTI')
+
+
+def _first_rows_kept(condition: exp.Expr) -> exp.Expr:
+    """``condition``, a HAVING or QUALIFY, with each test that keeps the first row of a window's
+    partition (``ROW_NUMBER() OVER (...) = 1``) taken as TRUE: a row read twice is the first row
+    once, or two equal rows are, so it keeps the same values however many times a row is read."""
+
+    def first(node: exp.Expr) -> exp.Expr:
+        if isinstance(node, (exp.EQ, exp.LTE, exp.LT)):
+            window, bound = node.this, node.expression
+            if isinstance(node, exp.EQ) and isinstance(bound, exp.Window):
+                window, bound = bound, window
+            limit = 2 if isinstance(node, exp.LT) else 1
+            if (
+                isinstance(window, exp.Window)
+                and isinstance(window.this, (exp.RowNumber, exp.Rank, exp.DenseRank))
+                and isinstance(bound, exp.Literal)
+                and bound.is_int
+                and int(bound.name) == limit
+            ):
+                return exp.true()
+        return node
+
+    return condition.copy().transform(first)
+
+
+def _ons_hold(scope: Scope) -> dict[int, tuple[frozenset[str] | None, frozenset[str] | None]]:
+    """For each join of ``scope`` (by id), the aliases whose values its ON holds on, and those whose
+    values it shapes, None for every alias. Joins nest to the left: ``a JOIN c ON p RIGHT JOIN b ON
+    q`` is ``b LEFT JOIN (a JOIN c ON p) ON q``. An outer join's ON holds only on its side that may
+    find no row: the relation a LEFT JOIN joins, those before a RIGHT JOIN, and neither side of a
+    FULL JOIN. Any other ON holds on every row the joins before it make, and so on those a later
+    LEFT JOIN joins to them; a RIGHT or FULL JOIN keeps every row of the relation it joins whatever
+    held before it since the last comma (:func:`_join_groups`). An inner join's ON may leave no row
+    at all, so it holds on the relations across a comma too. An ON shapes the values it holds on,
+    and those of the relation a later LEFT or inner join joins by an ON that reads one of them,
+    which finds its rows by what that side holds, NULL where the ON found none. It is not taken to
+    hold there: the later ON can find a row for a NULL, as ``COALESCE`` can. A FULL JOIN keeps
+    every row of both its sides, and its ON shapes neither's values. Where a clause after the join
+    that can drop the rows an alias is NULL on reads it (:func:`_drops_rows`), the ON decides which
+    rows of every side are kept, and shapes every alias: even where the clause keeps the rows it
+    found none for, as ``c.id IS NULL`` does, it drops the others. So it does where a LIMIT or the
+    like picks rows by how many there are. A RIGHT JOIN keeps every row of what it joins, and so
+    decides only which rows of the relations before it are kept. A GROUP BY, a DISTINCT, a FULL
+    JOIN and a LEFT JOIN of a LATERAL subquery or a table function keep a row of every row."""
+    query = scope.expression
+    position = {id(join): i for i, join in enumerate(query.args.get('joins') or [])}
+    # For each alias, the position of the last join that drops the rows it is NULL on, or one past
+    # them all where a filter reads it.
+    dropped_at = {
+        alias: i
+        for i, join in enumerate(query.args.get('joins') or [])
+        if _drops_rows(join)
+        for alias in _aliases_read([join])
+    }
+    filters = [query.args.get(key) for key in ('where', 'having', 'qualify')]
+    dropped_at |= dict.fromkeys(_aliases_read(filters), len(position))
+    picked = _repeats_matter(scope, False) or '' in dropped_at  # '' may be any alias
+    found: dict[int, tuple[frozenset[str] | None, frozenset[str] | None]] = {}
+    for start, joins in _join_groups(query):
+        before = [start.this.alias_or_name]
+        made: dict[int, frozenset[str] | None] = {}
+        # For each ON that holds on some aliases only, those that are NULL where it finds no row,
+        # from the join at the position given on, and the RIGHT JOINs that read them.
+        nulls: dict[int, tuple[set[str], int]] = {}
+        rights: dict[int, list[int]] = {}
+        for join in joins:
+            side = (join.side or '').upper()
+            alias = join.this.alias_or_name
+            at = position[id(join)]
+            read = _aliases_read([join])
+            if side == 'RIGHT':
+                for k, (aliases, _) in nulls.items():
+                    if not aliases.isdisjoint(read):
+                        rights.setdefault(k, []).append(id(join))
+            if side in ('RIGHT', 'FULL'):
+                nulls |= {k: (set(before), at) for k, v in made.items() if v is None}
+                made = {k: frozenset(before) if v is None else v for k, v in made.items()}
+            else:
+                for aliases, _ in nulls.values():
+                    if not aliases.isdisjoint(read):
+                        aliases.add(alias)
+            made[id(join)] = {
+                'LEFT': frozenset({alias}),
+                'RIGHT': frozenset(before),
+                'FULL': frozenset(),
+            }.get(side)
+            if side == 'FULL':
+                nulls[id(join)] = ({*before, alias}, at)
+            elif (holds := made[id(join)]) is not None:
+                nulls[id(join)] = (set(holds), at)
+            before.append(alias)
+        for k, v in made.items():
+            if k not in nulls:
+                found[k] = (v, None)
+                continue
+            aliases, since = nulls[k]
+            if picked or any(dropped_at.get(a, -1) > since for a in aliases):
+                found[k] = (v, None)
+                continue
+            shaped = set(aliases) if v else set()
+            for right in rights.get(k, ()):
+                shaped |= aliases | nulls[right][0]
+            found[k] = (v, frozenset(shaped))
+    return found
+
+
+def _nullable_alias(select: exp.Expr, join: exp.Join) -> str | None:
+    """The alias of the one relation on the side of ``join`` that may find no row: the one a LEFT
+    JOIN joins, or the one read FROM or after a comma when a RIGHT JOIN is the first join to it
+    (:func:`_join_groups`). None for another join."""
+    side = (join.side or '').upper()
+    if side == 'LEFT':
+        return str(join.this.alias_or_name)
+    if side == 'RIGHT':
+        groups = _join_groups(select)
+        return next(
+            (str(start.this.alias_or_name) for start, joins in groups if joins and joins[0] is join), None
+        )
+    return None
 
 
 _FILTERED = ('WHERE', 'HAVING', 'QUALIFY')
@@ -1316,12 +2653,16 @@ class _Clause(NamedTuple):
     """The join, for a join's ON."""
 
 
-def _row_clauses(query: exp.Query, scope: Scope, folded: Collection[int] = ()) -> Iterator[_Clause]:
+def _row_clauses(
+    query: exp.Query, scope: Scope, selected: Mapping[int, Sequence[exp.Expr]], folded: Collection[int] = ()
+) -> Iterator[_Clause]:
     """The joins, filters and grouping of ``query``, its DISTINCT and DISTINCT ON, LIMIT and OFFSET,
     the ORDER BY those pick rows by, the rows a set operation that removes duplicates compares, and
-    the rows it makes from a table function, VALUES, an UNNEST, a LATERAL or a Snowflake TABLE(...).
+    the rows it makes from a table function, VALUES, an UNNEST, a LATERAL, a Snowflake TABLE(...),
+    a PIVOT, an UNPIVOT or a CTE or subquery that reads no relation, and a sample of them.
     One walk gives both the conditions and the references; the WHERE of a scope in ``folded`` (by
-    id) is part of a join's ON instead."""
+    id) is part of a join's ON instead, and ``selected`` holds the set-returning calls each SELECT
+    selects (see :func:`_made_rows`)."""
     args = query.args
     for join in args.get('joins') or []:
         on = join.args.get('on')
@@ -1379,21 +2720,43 @@ def _row_clauses(query: exp.Query, scope: Scope, folded: Collection[int] = ()) -
         if query.args.get('distinct') or kind != 'UNION':
             items = [item for select in _branches(query) for item in _selected(select)]
             yield _Clause(kind, ['DISTINCT' if query.args.get('distinct') else 'ALL'], items)
-    # Rows the query makes itself, from a table function or VALUES, which no column of a relation
-    # describes: what they are is in the SQL.
-    for _, source in scope.selected_sources.values():
+    # A sample of the rows the query reads (DuckDB's USING SAMPLE), or of those of one source.
+    sample = args.get('sample')
+    if isinstance(sample, exp.TableSample):
+        yield _Clause('SAMPLE', [_Printed(sample)], [])
+    # Rows the query makes itself, from a table function, VALUES or a query that reads no relation,
+    # which no column of a relation describes: what they are is in the SQL.
+    for node, source in scope.selected_sources.values():
+        sample = node.args.get('sample')
+        if isinstance(sample, exp.TableSample):
+            yield _Clause('SAMPLE', [_Printed(sample)], [])
+        # A PIVOT groups the rows it reads and an UNPIVOT makes several rows of each.
+        for pivot in node.args.get('pivots') or []:
+            made = pivot.copy()
+            made.set('alias', None)  # what it is called is not what it holds
+            yield _Clause('ROWS FROM', [made], [])
         if isinstance(source, exp.Table) and not isinstance(source.this, exp.Identifier):
             yield _Clause('ROWS FROM', [source.this], [])
         elif isinstance(source, Scope) and isinstance(source.expression, exp.Values):
             values = source.expression.copy()
             values.set('alias', None)  # what it is called is not what it holds
             yield _Clause('ROWS FROM', [_Printed(values, unbracket=True)], [])
+        elif isinstance(source, Scope) and not any(source.expression.find_all(*_ROW_SOURCES)):
+            yield _Clause('ROWS FROM', [_Printed(source.expression, unbracket=True)], [])
     # An UNNEST, a LATERAL or a Snowflake TABLE(...) makes rows from each row of another source, and
     # no relation describes them.
     joined = [args.get('from_'), *(args.get('joins') or [])]
     for made in [*(j.this for j in joined if j is not None), *(args.get('laterals') or [])]:
         if isinstance(made, (exp.Unnest, exp.Lateral, exp.TableFromRows)):
             yield _Clause('ROWS FROM', [made], [])
+    # A set-returning function the query selects makes several rows of each row it reads, as an
+    # UNNEST joined does, and what they are follows the columns it reads.
+    for call in selected.get(id(query), ()):
+        yield _Clause('ROWS FROM', [call], [call])
+
+
+# What a query reads rows from: a relation or table function, VALUES, or rows another source makes.
+_ROW_SOURCES = (exp.Table, exp.Values, exp.Unnest, exp.Lateral, exp.TableFromRows)
 
 
 def _selected(select: exp.Select) -> list[exp.Expr]:
@@ -1433,7 +2796,9 @@ def _branch_items(query: exp.SetOperation, term: exp.Expr) -> dict[str, list[exp
     return found
 
 
-_ATOM = re.compile(r'[\w."`$#\[\]]+(?:\.\*)?')
+_PART = r'(?:[\w$#]+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\])'
+# A name, which needs no brackets inside another expression: its parts, each quoted or not.
+_ATOM = re.compile(rf'{_PART}(?:\.{_PART})*(?:\.\*)?')
 
 
 _TOKEN = re.compile(r'__kreading\d+__')
@@ -1580,18 +2945,74 @@ def without_readings(text: str, dialect: DialectType = None) -> str:
         if reading:
             escaped = reading_key(relation)
             identifier.set('this', escaped)
-            identifier.set('quoted', '#' in escaped)
+            identifier.set('quoted', needs_quotes(escaped, dialect))
     return tree.sql(dialect=dialect)
 
 
-def _sql_name(name: str, dialect: DialectType) -> str:
-    """A name in canonical text (see :func:`reading_key`) as SQL: each part with a ``#`` quoted."""
-    if '#' not in name:
-        return name
-    return '.'.join(
-        exp.to_identifier(part, quoted=True).sql(dialect=dialect) if '#' in part else part
-        for part in name.split('.')
+_WORD = re.compile(r'[a-z_][a-z0-9_]*')
+
+
+@functools.cache
+def _meaningful_words(dialect: type[Dialect]) -> frozenset[str]:
+    """The lower-case words ``dialect`` reads as something other than a column: its keywords (the
+    literals ``true`` and ``null``, ``current_date`` and the other functions without brackets
+    among them), the functions it parses without brackets, and the words its printer quotes, and
+    ``while``, which sqlglot reads as the start of a loop wherever a statement can start."""
+    words = {
+        'while',
+        *dialect.tokenizer_class.KEYWORDS,
+        *dialect.parser_class.NO_PAREN_FUNCTION_PARSERS,
+        *dialect.generator_class.RESERVED_KEYWORDS,
+    }
+    return frozenset(w.lower() for w in words)
+
+
+@functools.lru_cache(maxsize=16384)
+def needs_quotes(part: str, dialect: DialectType) -> bool:
+    """Whether ``part``, one part of a name in canonical text, is quoted there: where it has a
+    ``#``, which names a reading (see :func:`reading_key`), or where ``dialect`` would not read it
+    back, alone, as a column of that name. ``ds6-module-2`` reads as a subtraction, ``2024`` and
+    ``true`` as literals, ``end`` as a keyword: a column of a table function is named alone, so a
+    part must read back as itself there as well as after a relation."""
+    if '#' in part:
+        return True
+    resolved = Dialect.get_or_raise(dialect)
+    # A plain word reads back as itself unless the dialect gives it a meaning of its own, which
+    # spares parsing the commonest names, and the cache, which a large project's parts outgrow.
+    if _WORD.fullmatch(part) and part not in _meaningful_words(type(resolved)):
+        return False
+    # The words the dialect's printer quotes itself, as a name may stand where only a name can.
+    if part.lower() in resolved.generator_class.RESERVED_KEYWORDS:
+        return True
+    try:
+        tree = sqlglot.parse_one(part, read=dialect)
+    except PARSE_ERRORS:
+        return True
+    return not (
+        isinstance(tree, exp.Column)
+        and not tree.table
+        and isinstance(tree.this, exp.Identifier)
+        and not tree.this.quoted
+        and tree.name == part
     )
+
+
+@functools.lru_cache(maxsize=16384)
+def sql_part(part: str, dialect: DialectType) -> str:
+    """One part of a name in canonical text as SQL: quoted as ``dialect`` quotes where it needs it
+    (see :func:`needs_quotes`), and as it is otherwise."""
+    return exp.to_identifier(part, quoted=True).sql(dialect=dialect) if needs_quotes(part, dialect) else part
+
+
+@functools.lru_cache(maxsize=16384)
+def _sql_name(name: str, dialect: DialectType) -> str:
+    """A name in canonical text (see :func:`reading_key`), a relation key or one with a column, as
+    SQL: each part as :func:`sql_part` prints it."""
+    parts = name.split('.')
+    if len(parts) > 2 and parts[0] == 'file':
+        # Files' paths are written as they are, not as a key escapes their dots (``x%2ecsv``).
+        parts[2] = parts[2].replace('%2e', '.')
+    return '.'.join(sql_part(part, dialect) for part in parts)
 
 
 def _unquoted(name: str) -> str:
@@ -1732,6 +3153,36 @@ OUTER_SIDES = ('LEFT', 'RIGHT', 'FULL')
 """The sides of an outer join, as ``Join.side`` spells them."""
 
 
+def _inner_joins(query: exp.Expr) -> set[int]:
+    """The ids of ``query``'s inner joins: a JOIN, INNER JOIN, CROSS JOIN or comma join, which
+    commute with each other, of a relation, CTE or subquery rather than of rows another source
+    makes (an UNNEST, a LATERAL, a table function of another source's columns)."""
+    return {
+        id(join)
+        for join in query.args.get('joins') or []
+        if not join.side
+        and (join.kind or '').upper() in ('', 'INNER', 'CROSS')
+        and not join.args.get('method')
+        and not isinstance(join.this, (exp.Unnest, exp.Lateral, exp.TableFromRows))
+    }
+
+
+def _joined(scope: Scope, join: exp.Join) -> tuple[exp.Expr, exp.Table | Scope] | None:
+    """What ``join`` joins in ``scope``: the reference to it and the table or query it reads. The
+    right side of a SEMI or ANTI join selects no column, so it is not among the scope's selected
+    sources, yet which relation it is decides which rows the join keeps."""
+    name = join.this.alias_or_name
+    selected = scope.selected_sources.get(name)
+    if selected is None and isinstance(source := scope.sources.get(name), (exp.Table, Scope)):
+        return join.this, source
+    return selected
+
+
+def _names(text: str, reading: str) -> bool:
+    """Whether ``text``, a condition, names the relation or reading ``reading``."""
+    return re.search(rf'(?<![\w"]){re.escape(reading)}(?![\w"#])', text) is not None
+
+
 def in_context(condition: str, side: str | None = None, before: Sequence[str] = ()) -> str:
     """``condition`` labelled with where it applies, so that moving it changes it.
 
@@ -1780,8 +3231,9 @@ class _Scopes:
     read_before: dict[str, list[str]] = field(default_factory=dict)
     """Tables read before a window function, QUALIFY or LIMIT, with those steps, keyed so too."""
     folded: dict[int, Scope] = field(default_factory=dict)
-    """For a LEFT JOIN (by id) of a CTE or subquery that only selects and filters, that scope:
-    its WHERE is part of the join's ON, as it decides the same rows."""
+    """For an outer join (by id) whose side that may find no row is one CTE or subquery that only
+    selects and filters (:func:`_nullable_alias`), that scope: its WHERE is part of the join's ON,
+    as it decides the same rows."""
     stars: dict[str, list[str]] = field(default_factory=dict)
     """Tables whose every column reaches the output through a ``SELECT *`` that could not be
     expanded, with the columns the star leaves out."""
@@ -1833,9 +3285,9 @@ def _scopes(
             if isinstance(source, Scope):
                 references[id(source)] += 1
         for join in select.args.get('joins') or []:
-            joined = scope.selected_sources.get(join.this.alias_or_name)
+            joined = scope.selected_sources.get(_nullable_alias(select, join) or '')
             target = joined[1] if joined else None
-            if (join.side or '').upper() == 'LEFT' and isinstance(target, Scope) and _filters_only(target):
+            if isinstance(target, Scope) and _filters_only(target):
                 found.folded[id(join)] = target
     for table, table_read in table_reads.items():
         if all(r[0] for r in table_read):
@@ -1899,18 +3351,26 @@ def _star_reads(
 
 def _nullable_names(select: exp.Select, names: list[str]) -> dict[str, str]:
     """The relations ``select`` reads, by name, that an outer join may find no row of: the one a
-    LEFT JOIN joins, those before a RIGHT JOIN, and both sides of a FULL JOIN."""
-    joined = [j.this.alias_or_name for j in select.args.get('joins') or []]
-    earlier = [n for n in names if n not in joined]
+    LEFT JOIN joins, those before a RIGHT JOIN since the last comma (:func:`_join_groups`), and both
+    sides of a FULL JOIN."""
+    joined = {j.this.alias_or_name for j in select.args.get('joins') or []}
     found: dict[str, str] = {}
-    for join, name in zip(select.args.get('joins') or [], joined, strict=True):
-        side = (join.side or '').upper()
-        if side in ('LEFT', 'FULL'):
-            found.setdefault(name, side)
-        if side in ('RIGHT', 'FULL'):
-            for other in earlier:
-                found.setdefault(other, side)
-        earlier.append(name)
+    for start, joins in _join_groups(select):
+        # Before the first comma, any relation the joins do not join, as the FROM.
+        earlier = (
+            [start.this.alias_or_name]
+            if isinstance(start, exp.Join)
+            else [n for n in names if n not in joined]
+        )
+        for join in joins:
+            name = join.this.alias_or_name
+            side = (join.side or '').upper()
+            if side in ('LEFT', 'FULL'):
+                found.setdefault(name, side)
+            if side in ('RIGHT', 'FULL'):
+                for other in earlier:
+                    found.setdefault(other, side)
+            earlier.append(name)
     return found
 
 
@@ -1972,6 +3432,28 @@ def _spell_out_group_by_all(select: exp.Expr) -> None:
         select.set('group', None)  # only aggregates: one row, as with no GROUP BY at all
 
 
+class Rows(NamedTuple):
+    """The conditions that decide the rows a query reads (:meth:`Canonical.rows_read`)."""
+
+    whether: frozenset[str]
+    """Those that decide whether each row is read at all, or, below one that picks rows by how
+    many there are, as a LIMIT does, how many times."""
+    times: frozenset[str]
+    """Those that decide only how many times a row is read: the ON of a left join, and the
+    conditions of the side it joins, where nothing else reads that side."""
+
+
+class _Repeats(Enum):
+    """How the conditions of a scope decide the rows a value reads through it."""
+
+    SPLIT = 'split'
+    """Those that only repeat rows apart from those that decide whether they are read."""
+    MATTER = 'matter'
+    """Every one decides whether: how many times a row is read decides which rows are."""
+    ONLY = 'only'
+    """Every one decides only how many times a row of the other side of a left join is read."""
+
+
 class Canonical:
     """Column expressions and conditions in terms of physical columns only: CTEs, subqueries and
     aliases inlined, each column named by its relation key, as the graph holds them."""
@@ -2003,13 +3485,23 @@ class Canonical:
         # Each condition's text, as printed before its readings are named, to the queries (by
         # ``id``) whose clauses give it, with where in each it holds.
         self.condition_scopes: dict[str, dict[int, list[_Where]]] = {}
+        # Each condition's text, as printed before its readings are named, to the clauses that give
+        # it: the query (by ``id``) and the join (by ``id``) or the clause's label.
+        self.origins: dict[str, set[tuple[int, int | str]]] = {}
         self._wheres: dict[int, list[tuple[str, _Where]]] = {}
         self._read: dict[tuple[int, str], tuple[LineageNode, frozenset[Reading]]] = {}
+        # The subqueries each condition of a query (by ``id`` and text) reads, each with whether
+        # only its giving a row or none matters (EXISTS), and the conditions they bring.
+        self._subqueries: dict[tuple[int, str], list[tuple[Scope, bool]]] = {}
+        self._beneath: dict[tuple[int, str], frozenset[str]] = {}
+        self._rows: dict[int, Rows] = {}
 
-    def held(self, query: int, child: LineageNode | None) -> frozenset[str]:
+    def held(self, query: int, child: LineageNode | None, shaping: bool = False) -> frozenset[str]:
         """The conditions of ``query`` that hold on the rows of ``child``, an input of one of its
         values (None for a value with none, as ``COUNT(*)``): those on the alias it is read through,
-        whose filters read no other reading of a relation it is read from (:func:`_apart`)."""
+        whose filters read no other reading of a relation it is read from (:func:`_apart`). With
+        ``shaping``, those that shape its values there, as the ON of a left join does the side of
+        another whose ON reads it (:class:`_Where`)."""
         wheres = self._wheres.get(query)
         if not wheres:
             return frozenset()
@@ -2017,7 +3509,8 @@ class Canonical:
         mine: frozenset[Reading] | None = None
         found: set[str] = set()
         for text, where in wheres:
-            if where.only is not None and alias not in where.only:
+            aliases = where.shapes if shaping else where.only
+            if aliases is not None and alias not in aliases:
                 continue
             if where.readings and child is not None:
                 if mine is None:
@@ -2026,6 +3519,97 @@ class Canonical:
                     continue
             found.add(text)
         return frozenset(found)
+
+    def rows_read(self, query: int) -> Rows:
+        """The conditions that shape a value of ``query`` that reads no column, as ``COUNT(*)``,
+        ``1`` or ``ROW_NUMBER() OVER ()``: it follows how many rows the query reads, which each of
+        its conditions but an ORDER BY can change, and each of those of the CTEs, subqueries and set
+        operation branches it reads rows from. Below a condition that picks some rows over others,
+        which rows reach it matters too, so every condition does, as for a value read from them.
+        Of these, the ON of a left join and the conditions of the side it joins decide only how many
+        times each row of the other side is read (``times``), where nothing else reads that side;
+        each other decides whether a row is read at all (``whether``)."""
+        if query not in self._rows:
+            scope = self.scopes.get(query)
+            whether: set[str] = set()
+            times: set[str] = set()
+            if scope is not None:
+                self._rows_read(scope, False, False, _Repeats.SPLIT, whether, times, set())
+            self._rows[query] = Rows(frozenset(whether), frozenset(times - whether))
+        return self._rows[query]
+
+    def beneath(self, query: int, texts: Iterable[str]) -> frozenset[str]:
+        """The conditions that decide what the subqueries the conditions ``texts`` of ``query``
+        read give, and so whether those conditions keep a row: each of the subquery's own and of
+        those it reads rows from, or for an EXISTS, those that can change whether it gives a row
+        (:meth:`rows_read`)."""
+        found: set[str] = set()
+        for text in texts:
+            key = (query, text)
+            if key not in self._subqueries:
+                continue
+            if key not in self._beneath:
+                inner: set[str] = set()
+                seen: set[tuple[int, bool, _Repeats]] = set()
+                for scope, exists in self._subqueries[key]:
+                    self._rows_read(scope, not exists, True, _Repeats.MATTER, inner, inner, seen)
+                self._beneath[key] = frozenset(inner)
+            found |= self._beneath[key]
+        return frozenset(found)
+
+    def _rows_read(
+        self,
+        scope: Scope,
+        which: bool,
+        counted: bool,
+        repeats: _Repeats,
+        whether: set[str],
+        times: set[str],
+        seen: set[tuple[int, bool, _Repeats]],
+    ) -> None:
+        """Add the conditions of ``scope`` and of the scopes it reads rows from that decide which
+        rows it gives (``which``), or else how many: of its own rows if ``counted``, or of those it
+        reads, which an aggregate with no GROUP BY makes one row of. Each goes to ``times`` if it
+        decides only how many times a row is read (see :class:`_Repeats`), else to ``whether``."""
+        if (id(scope), which, repeats) in seen:
+            return
+        seen.add((id(scope), which, repeats))
+        query = scope.expression
+        if repeats is _Repeats.SPLIT and _repeats_matter(scope, which):
+            repeats = _Repeats.MATTER
+        joins = _repeating_joins(scope, which) if repeats is _Repeats.SPLIT else {}
+        clauses = {id(join) for join in joins.values()}
+
+        def repeating(text: str) -> bool:
+            if repeats is not _Repeats.SPLIT:
+                return repeats is _Repeats.ONLY
+            mine = {clause for at, clause in self.origins.get(text, ()) if at == id(query)}
+            return bool(mine) and mine <= clauses
+
+        texts = {text for text, _ in self._wheres.get(id(query), ())}
+        one_row = False
+        if not which:
+            labels = {text: text.partition(': ')[0].partition(' BEFORE ')[0] for text in texts}
+            # The order a LIMIT picks rows in never changes how many it picks.
+            texts = {text for text in texts if labels[text] != 'ORDER BY'}
+            one_row = counted and _one_row(query) and 'ROWS FROM' not in labels.values()
+            if one_row:
+                texts = {text for text in texts if labels[text] in _COUNTED}
+            which = any(labels[text] not in _COUNTED for text in texts)
+        repeated = {text for text in texts if repeating(text)}
+        whether |= texts - repeated
+        times |= repeated
+        whether |= self.beneath(id(query), texts - repeated)
+        times |= self.beneath(id(query), repeated)
+        if one_row:
+            return
+        for inner in scope.set_operation_scopes:
+            if isinstance(inner, Scope):
+                self._rows_read(inner, which, True, repeats, whether, times, seen)
+        for node, source in scope.selected_sources.values():
+            if isinstance(source, Scope):
+                below = _Repeats.ONLY if id(node) in joins else repeats
+                self._rows_read(source, which, True, below, whether, times, seen)
 
     def reference(self, scope: Scope | None, alias: str | None) -> str:
         """The path segment of the reference to a CTE referenced more than once that ``alias`` in
@@ -2059,7 +3643,7 @@ class Canonical:
         """A reading of ``table`` through the CTE references ``path`` names: its relation, and the
         token that stands for this reading where the statement reads the relation more than once,
         else the relation again, as one reading of a relation read once is any other."""
-        key = table_key(table, self.default_catalog, self.default_db)
+        key = self.key(table)
         return (key, self.relation(table, path) if id(table) in self.repeated else key)
 
     def reading_name(self, reading: Reading) -> str:
@@ -2075,7 +3659,7 @@ class Canonical:
         alias = column.table
         found = scope.selected_sources.get(alias)
         source = found[1] if found else None
-        if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
+        if isinstance(source, exp.Table) and isinstance(source.this, (exp.Identifier, exp.Func)):
             return frozenset({self.reading(source, path)})
         if isinstance(source, Scope):
             try:
@@ -2090,50 +3674,42 @@ class Canonical:
         """Find the relations ``root`` reads more than once: in two places, or in a CTE that two
         references read."""
         self.scopes = {id(inner.expression): inner for inner in root.traverse()}
-        referrers: dict[int, list[Scope]] = defaultdict(list)
-        references: dict[int, int] = {}  # by the id of each reference to a CTE, the CTE's scope
-        tables: dict[int, tuple[exp.Table, Scope]] = {}
-        for scope in root.traverse():
-            for table, source in scope.selected_sources.values():
-                if isinstance(source, Scope) and source.is_cte and isinstance(table, exp.Table):
-                    referrers[id(source)].append(scope)
-                    references[id(table)] = id(source)
-            for source in scope.sources.values():
-                if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
-                    tables.setdefault(id(source), (source, scope))
-        if not tables:
+        readings = Readings(root, self.key)
+        if not readings.tables:
             return
-        self.ctes = {f'/{r}': cte for r, cte in references.items() if len(referrers[cte]) > 1}
-        reach: dict[int, int] = {}
+        self.ctes = {
+            f'/{r}': cte for r, cte in readings.references.items() if len(readings.referrers[cte]) > 1
+        }
+        totals = readings.counts()
+        self.repeated = {i for i in readings.tables if totals[readings.keys[i]] > 1}
 
-        def reached(scope: Scope) -> int:
-            """How many times the statement reads the rows of ``scope``."""
-            if id(scope) not in reach:
-                reach[id(scope)] = 1  # a recursive CTE reads itself
-                if scope.is_cte:
-                    reach[id(scope)] = sum(reached(r) for r in referrers.get(id(scope), [])) or 1
-                elif scope.parent is not None:
-                    reach[id(scope)] = reached(scope.parent)
-            return reach[id(scope)]
-
-        keys = {i: table_key(t, self.default_catalog, self.default_db) for i, (t, _) in tables.items()}
-        totals: Counter[str] = Counter()
-        for i, (_, scope) in tables.items():
-            totals[keys[i]] += reached(scope)
-        self.repeated = {i for i in tables if totals[keys[i]] > 1}
+    def key(self, table: exp.Table) -> str:
+        """The key canonical text names ``table`` by: its relation's, or for a table function that
+        reads no files by a literal path (``range(3)``, ``read_parquet($path)``), whose rows are of
+        no relation, its call as one part of a key (``range(0, 3)``), so that the columns of two such
+        functions in one query, or of two readings of one, are named apart."""
+        if table.name:
+            return table_key(table, self.default_catalog, self.default_db)
+        return key_part(table.this.sql(dialect=self.dialect))
 
     def relation(self, table: exp.Table, path: str = '') -> str:
         """How ``table``, read through the CTE references ``path`` names, is named in a canonical
         expression: by its relation, or, where the statement reads that relation more than once,
         by a token for this reading, named later (see :meth:`name_readings`)."""
-        key = table_key(table, self.default_catalog, self.default_db)
+        key = self.key(table)
         if id(table) not in self.repeated:
-            return _sql_name(reading_key(key), self.dialect) if '#' in key else key
+            return _sql_name(reading_key(key), self.dialect)
         token = self.tokens.get((path, id(table)))
         if token is None:
             token = self.tokens[path, id(table)] = f'__kreading{len(self.tokens)}__'
             self.relations[token] = key
         return token
+
+    def column(self, table: exp.Table, name: str, path: str = '') -> str:
+        """How the column ``name`` of ``table``, read through the CTE references ``path`` names, is
+        named in canonical text: by its relation, or a table function's by its call (see
+        :meth:`key`), as :meth:`relation` names either."""
+        return f'{self.relation(table, path)}.{sql_part(name, self.dialect)}'
 
     def segment(self, reference: exp.Expr) -> str:
         """The path segment of ``reference``, a reference to a CTE, if the CTE is referenced more
@@ -2302,7 +3878,7 @@ class Canonical:
         return _TOKEN.sub(lambda m: self._printed(self.relations.get(m.group(), m.group())), text)
 
     def _printed(self, key: str) -> str:
-        return _sql_name(reading_key(key), self.dialect) if '#' in key else key
+        return _sql_name(reading_key(key), self.dialect)
 
     def rename(self, text: str) -> str:
         """``text`` with each token in it named, and the branches of a set operation, and the terms
@@ -2329,13 +3905,18 @@ class Canonical:
             return cached[1]
         self.memo[key] = (node, '...')  # guards against cycles while this node is expanded
         text = self._expand(node, path)
+        if len(text) > MAX_CANONICAL:
+            # A formula that reads a column more than once doubles at each step it is inlined
+            # through: past a size it is named by its digest, which two equal formulas share, so
+            # the text of every step after it stays bounded.
+            text = f"{DIGEST}('{hashlib.sha256(text.encode()).hexdigest()[:32]}')"
         self.memo[key] = (node, text)
         return text
 
     def _expand(self, node: LineageNode, path: str = '') -> str:
         expression = node.expression
         if isinstance(expression, exp.Table):
-            return f'{self.relation(expression, path)}.{_plain(node.name.rsplit(".", 1)[-1])}'
+            return self.column(expression, _plain(node.name.rsplit('.', 1)[-1]), path)
         if isinstance(node.source, exp.SetOperation) and node.downstream:
             branches = [self.node(child, path) for child in node.downstream]
             if not isinstance(node.source, exp.Except):
@@ -2347,7 +3928,9 @@ class Canonical:
             # A star that could not be expanded, over several relations: each could supply the column
             # asked for, as in the column's sources. One that replaces or renames columns may not pass
             # the column on as it is, so its formula keeps the relation's star.
-            asked = '*' if _renames(node.source) else _plain(node.name.rsplit('.', 1)[-1])
+            asked = (
+                '*' if _renames(node.source) else sql_part(_plain(node.name.rsplit('.', 1)[-1]), self.dialect)
+            )
             return ', '.join(
                 f'{self.relation(child.expression, path)}.{asked}'
                 if isinstance(child.expression, exp.Table) and child.name == '*'
@@ -2368,8 +3951,7 @@ class Canonical:
             if child is not None:
                 return _inline(self.node(child, path + self.through(scope, item)))
             if len(star_tables) == 1 and isinstance(star_tables[0].expression, exp.Table):
-                relation = self.relation(star_tables[0].expression, path)
-                return exp.Var(this=f'{relation}.{item.name.lower()}')
+                return exp.Var(this=self.column(star_tables[0].expression, item.name.lower(), path))
             return item
 
         # The lineage node's expression belongs to the analysed statement, so rather than copying
@@ -2432,7 +4014,9 @@ class Canonical:
         except (SqlglotError, ValueError, KeyError, IndexError, AttributeError):
             return None
 
-    def conditions(self, root: Scope, schema: MappingSchema, scopes: _Scopes) -> list[str]:
+    def conditions(
+        self, root: Scope, schema: MappingSchema, scopes: _Scopes, made: Mapping[int, Sequence[exp.Expr]]
+    ) -> list[str]:
         """The statement's joins, filters, grouping, DISTINCT, LIMIT and OFFSET, and the ORDER BY
         a LIMIT or DISTINCT ON picks rows by, each labelled with where it applies (see
         :func:`in_context`)."""
@@ -2445,9 +4029,15 @@ class Canonical:
             if not isinstance(query, exp.Query):
                 continue
             side, before = scopes.sides.get(id(scope)), scopes.before.get(id(scope), [])
-            for clause in _row_clauses(query, scope, folded):
+            commuting = _inner_joins(query)
+            holds = _ons_hold(scope)
+            inner_on: list[str] = []  # what the ONs of those joins say
+            subqueries = {id(inner.expression): inner for inner in scope.subquery_scopes}
+
+            for clause in _row_clauses(query, scope, made, folded):
                 if clause.label is None:
                     continue
+                origin = id(clause.join) if clause.join is not None else clause.label
                 terms = [self._term(term, scope, schema, clause.union) for term in clause.terms]
                 inner = scopes.folded.get(id(clause.join)) if clause.join is not None else None
                 if inner is not None:
@@ -2464,16 +4054,33 @@ class Canonical:
                 condition = in_context(f'{clause.label}: {text}', side, steps + before)
                 if not clause.ordered and len(terms) > 1 and '__kreading' in text:
                     self.term_lists[condition] = terms
-                found.add(condition)
-                if clause.join is not None:
-                    # A join whose ON does not name the reading it joins, as ``ON TRUE`` does not,
-                    # names it in its label too: which reading it is is which rows it joins.
-                    joined = scope.selected_sources.get(clause.join.this.alias_or_name)
+                if clause.join is not None and id(clause.join) in commuting:
+                    # An inner join's ON filters the rows of every relation the inner joins bring
+                    # together, whichever join it is written on; ON TRUE filters none of them.
+                    inner_on.append(text)
+                    if text.upper() == 'TRUE':
+                        continue
+                self._add(found, condition, query, origin)
+                read = [
+                    (subqueries[id(node)], isinstance(node.parent, exp.Exists))
+                    for term in clause.terms
+                    if subqueries and isinstance(term, exp.Expr)
+                    for node in term.find_all(exp.Query)
+                    if id(node) in subqueries
+                ]
+                if read:
+                    self._subqueries.setdefault((id(query), condition), []).extend(read)
+                if clause.join is not None and id(clause.join) not in commuting:
+                    # A join whose ON names no relation or reading it joins, as ``ON TRUE`` does
+                    # not, names them in its label too: which they are is which rows it joins.
+                    joined = _joined(scope, clause.join)
                     readings = self._readings_in(joined[1], self.segment(joined[0])) if joined else []
-                    for reading in readings:
-                        if reading not in text:
+                    if not any(_names(text, r) for r in readings):
+                        for reading in readings:
                             label = clause.label.replace('JOIN ON', f'JOIN {reading} ON')
-                            found.add(in_context(f'{label}: {text}', side, steps + before))
+                            self._add(
+                                found, in_context(f'{label}: {text}', side, steps + before), query, origin
+                            )
                 filtered = {
                     r
                     for c in _filtered_columns(clause)
@@ -2484,25 +4091,70 @@ class Canonical:
                 # A filter folded into the join that reads its query is that query's own as well,
                 # and in the query that joins it, it filters the rows read through that join.
                 if inner is not None and clause.join is not None:
-                    through_join = self.reference(scope, clause.join.this.alias_or_name)
+                    through_join = self.reference(scope, _nullable_alias(query, clause.join))
                     filtered |= {
                         r
                         for c in inner.expression.args['where'].find_all(exp.Column)
                         for r in self.column_readings(c, inner, schema, through_join)
                     }
-                    held.setdefault(id(inner.expression), []).append(_Where(None, frozenset()))
-                held.setdefault(id(query), []).append(_Where(_only(clause), frozenset(filtered)))
+                    held.setdefault(id(inner.expression), []).append(_Where(None, frozenset(), None))
+                only, shapes = (
+                    holds.get(id(clause.join), (None, None)) if clause.join is not None else (None, None)
+                )
+                held.setdefault(id(query), []).append(_Where(only, frozenset(filtered), shapes))
+            # The relations an inner join brings together are a set, whichever side each is
+            # written on: one that none of their ONs names is listed as joined. Across a comma,
+            # each side is named by the relation it starts from written as LEFT JOINs.
+            joined_together = [
+                query.args.get('from_'),
+                *(j for j in query.args.get('joins') or [] if id(j) in commuting),
+            ]
+            groups = _join_groups(query)
+            kept = (
+                {id(start): _first_relation(start, joins) for start, joins in groups}
+                if len(groups) > 1
+                else {}
+            )
+            members = []
+            for part in joined_together:
+                if part is not None and not isinstance(
+                    part.this, (exp.Unnest, exp.Lateral, exp.TableFromRows)
+                ):
+                    joined = scope.selected_sources.get(kept.get(id(part), part.this.alias_or_name))
+                    if joined and (readings := self._readings_in(joined[1], self.segment(joined[0]))):
+                        members.append(readings)
+            if len(members) > 1:
+                said = ' '.join(inner_on)
+                steps = _steps_after(query, 'JOIN ON')
+                for readings in members:
+                    if not any(_names(said, r) for r in readings):
+                        for reading in readings:
+                            self._add(
+                                found,
+                                in_context(f'JOIN {reading} ON: TRUE', side, steps + before),
+                                query,
+                                'JOIN ON',
+                            )
         self._wheres = {}
         for text, queries in self.condition_scopes.items():
             for query_id, wheres in queries.items():
                 self._wheres.setdefault(query_id, []).extend((text, w) for w in wheres)
         return sorted(found)
 
+    def _add(self, found: set[str], text: str, query: exp.Expr, clause: int | str) -> None:
+        """Add the condition ``text`` to ``found``, as given by ``clause`` of ``query`` (see
+        ``origins``)."""
+        found.add(text)
+        self.origins.setdefault(text, set()).add((id(query), clause))
+
     def _readings_in(self, source: exp.Table | Scope, path: str) -> list[str]:
-        """The readings of relations the statement reads more than once that ``source``, read
-        through the CTE references ``path`` names, reads."""
+        """The relations ``source``, read through the CTE references ``path`` names, reads, each
+        named as :meth:`relation` names it: a reading of a relation the statement reads more than
+        once, and otherwise the relation. The rows of a table function are a condition of their
+        own (``ROWS FROM``)."""
         if isinstance(source, exp.Table):
-            return [self.relation(source, path)] if id(source) in self.repeated else []
+            named = isinstance(source.this, exp.Identifier) or id(source) in self.repeated
+            return [self.relation(source, path)] if named else []
         found: list[str] = []
         for branch in source.set_operation_scopes if isinstance(source.expression, exp.SetOperation) else []:
             found += self._readings_in(branch, path)
@@ -2614,7 +4266,7 @@ class Canonical:
             resolver = self.sources or _Sources(scope)
             source = resolver.of(item, scope) if item.table else single
             if isinstance(source, exp.Table):
-                return exp.Var(this=f'{self.relation(source)}.{item.name.lower()}')
+                return exp.Var(this=self.column(source, item.name.lower()))
             if isinstance(source, Scope):
                 traced = self.trace(item.name, source, schema)
                 if traced is None:
@@ -2682,6 +4334,7 @@ def _references(
     schema: MappingSchema,
     default_catalog: str | None,
     default_db: str | None,
+    made: Mapping[int, Sequence[exp.Expr]],
 ) -> list[tuple[str, str]]:
     """Physical columns that decide which rows a query returns (see :func:`_row_clauses`)."""
     found: list[tuple[str, str]] = []
@@ -2696,7 +4349,7 @@ def _references(
             continue
         columns = [
             c
-            for clause in _row_clauses(scope.expression, scope)
+            for clause in _row_clauses(scope.expression, scope, made)
             for part in clause.parts
             for c in part.find_all(exp.Column)
         ]
@@ -2704,7 +4357,8 @@ def _references(
             source = sources.of(column, scope)
             fields = _fields_read(column)
             if isinstance(source, exp.Table):
-                add(table_key(source, default_catalog, default_db), '.'.join((column.name, *fields)))
+                if source.name:  # a table function's rows are of no relation
+                    add(table_key(source, default_catalog, default_db), '.'.join((column.name, *fields)))
             elif isinstance(source, Scope):
                 try:
                     traced = tracer.trace(column.name, source, schema)
@@ -2716,6 +4370,65 @@ def _references(
                     )
                     if leaf_source:
                         add(leaf_source.relation, leaf_source.column)
+    return found
+
+
+def _columns_read(
+    root: Scope, sources: _Sources, default_catalog: str | None, default_db: str | None
+) -> list[tuple[str, str]]:
+    """Every physical column a query of the statement names from its relation, with the fields it
+    reads of it; not those a star selects, which are whatever the relation has."""
+    found: set[tuple[str, str]] = set()
+    for scope in root.traverse():
+        for column in scope.columns:
+            if not column.meta.get(_WRITTEN):
+                continue
+            source = sources.of(column, scope)
+            if isinstance(source, exp.Table) and source.name:  # a table function's rows are of no relation
+                key = table_key(source, default_catalog, default_db)
+                found.add((key, '.'.join((column.name, *_fields_read(column))).lower()))
+    return sorted(found)
+
+
+def _spared(
+    root: Scope,
+    spared: list[tuple[exp.Select, str | None, list[str]]],
+    tracer: _Tracer,
+    schema: MappingSchema,
+    default_catalog: str | None,
+    default_db: str | None,
+) -> set[tuple[str, str]]:
+    """The physical columns that the stars of ``spared`` (each with its SELECT, the source it
+    qualifies or None, and the names it leaves out, renames or replaces) name: of each source that
+    has or may have the name."""
+    scopes = {id(s.expression): s for s in root.traverse()}
+    found: set[tuple[str, str]] = set()
+    for select, qualifier, names in spared:
+        scope = scopes.get(id(select))
+        if scope is None:
+            continue
+        sources = (
+            [scope.sources.get(qualifier) or scope.sources.get(qualifier.lower())]
+            if qualifier
+            else [source for _, source in scope.selected_sources.values()]
+        )
+        for source, name in ((s, n) for s in sources for n in names):
+            if isinstance(source, exp.Table) and source.name:
+                try:
+                    listed = {c.lower() for c in schema.column_names(source)}
+                except (SqlglotError, ValueError, KeyError):
+                    listed = set()
+                if not listed or name.lower() in listed:
+                    found.add((table_key(source, default_catalog, default_db), name.lower()))
+            elif isinstance(source, Scope):
+                try:
+                    traced = tracer.trace(name, source, schema)
+                except (SqlglotError, ValueError, KeyError, IndexError, AttributeError):
+                    continue
+                for leaf, _, asked_for, path in _leaves(traced):
+                    leaf_source = _leaf_source(leaf, asked_for, 'direct', default_catalog, default_db, path)
+                    if leaf_source:
+                        found.add((leaf_source.relation, leaf_source.column.lower()))
     return found
 
 

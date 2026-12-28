@@ -567,7 +567,8 @@ impl Router {
 }
 
 /// Konstruct's native core: graph traversal, name resolution, search, search by meaning,
-/// formula identity, topic routing, the readers of Airflow and Dagster files and the server.
+/// formula identity, topic routing, ODCS data contracts, the readers of Airflow and Dagster files, the
+/// renderer of dbt's Jinja and the server.
 #[pymodule(name = "_core")]
 mod core_module {
     use pyo3::exceptions::PyImportError;
@@ -580,9 +581,17 @@ mod core_module {
     #[pymodule_export]
     use super::{GraphIndex, RelationNames, Router, SearchIndex, Server, graph_version, openapi};
     #[pymodule_export]
+    use crate::adf::python::{adf_is_factory_file, adf_read};
+    #[pymodule_export]
     use crate::airflow::python::{
         DagInfo, DbtInvocation, TaskInfo, looks_like_dag_file, parse_dag_file, parse_dag_source,
         parse_dbt_commands,
+    };
+    #[pymodule_export]
+    use crate::brief::python::{brief_find, brief_plan};
+    #[pymodule_export]
+    use crate::conform::python::{
+        conform_judge, conform_norm, conform_read_ddl, conform_read_yaml, conform_statements,
     };
     #[pymodule_export]
     use crate::dagster::python::{
@@ -590,19 +599,133 @@ mod core_module {
         parse_dagster_file, parse_dagster_source,
     };
     #[pymodule_export]
+    use crate::datafile::python::{TrackedFiles, data_file_columns};
+    #[pymodule_export]
+    use crate::dbt::python::{Artefact, read_artefact, relation_name};
+    #[pymodule_export]
     use crate::discover::python::{
         Tree, file_digest, file_identity, files_under, folder_digest, folder_files, name_accepts,
     };
+    /// The longest condition on a metric's rows a world holds in full, in characters.
+    #[pymodule_export]
+    const WORLD_MAX_CONDITION: usize = crate::facts::text::MAX_CONDITION;
+
+    #[pymodule_export]
+    use crate::alteryx::python::alteryx_read;
+    #[pymodule_export]
+    use crate::answers::python::{answers_origins, answers_refusal, answers_yaml_refusal};
+    #[pymodule_export]
+    use crate::assure::python::{
+        assure_assemble, assure_canonical, assure_digest, assure_identity, assure_journal,
+        assure_lines, assure_open_where, assure_plan, assure_population, assure_request,
+        assure_verify,
+    };
+    #[pymodule_export]
+    use crate::atlas::python::{atlas_benchmark, atlas_key};
+    #[pymodule_export]
+    use crate::attest::python::{
+        attest_build, attest_record, attest_sample, attest_seal, attest_verify,
+    };
+    #[pymodule_export]
+    use crate::crew::python::crew_redact;
+    #[pymodule_export]
+    use crate::diligence::python::{
+        diligence_assemble, diligence_bind, diligence_deviations, diligence_requested,
+        diligence_verify,
+    };
+    #[pymodule_export]
+    use crate::facts::python::{
+        Formulas, bounded_condition, condition_id, unique_keys, world_diff, world_evidence,
+        world_of, world_resolved,
+    };
+    #[pymodule_export]
+    use crate::glossary::python::{GlossaryRead, GlossaryTerm, glossary_read, glossary_slug};
+    #[pymodule_export]
+    use crate::guard::python::{guard_check, guard_scan, guard_trace};
+    #[pymodule_export]
+    use crate::handshake::python::{
+        handshake_answer, handshake_definitions, handshake_discard, handshake_finish,
+        handshake_kind, handshake_normalise, handshake_peek, handshake_start,
+    };
+    #[pymodule_export]
+    use crate::hcl::python::{Block, Ref, hcl_parse};
+    #[pymodule_export]
+    use crate::heal::python::{heal_parse, heal_rewrite, heal_transform};
     #[pymodule_export]
     use crate::identity::python::FormulaSet;
     #[pymodule_export]
+    use crate::informatica::python::informatica_read;
+    #[pymodule_export]
+    use crate::jinja::python::Renderer;
+    #[pymodule_export]
+    use crate::joins::python::{
+        ColumnSketch, FoundJoin, JoinStats, SketchBuilder, find_joins, sketch_containment,
+        sketch_csv,
+    };
+    #[pymodule_export]
+    use crate::json::python::{json_dumps, json_loads, json_read_lines};
+    #[pymodule_export]
+    use crate::keypath::python::shortest_key_path;
+    #[pymodule_export]
+    use crate::layout::python::{
+        Style, Text, layout_bar, layout_char_width, layout_command, layout_cut, layout_formula,
+        layout_header, layout_pad, layout_pairs, layout_paragraph, layout_plain_of,
+        layout_printable, layout_section, layout_sql, layout_table, layout_text, layout_tree,
+        layout_width_of, layout_wrap,
+    };
+    #[pymodule_export]
+    use crate::memory::python::{MemoryStore, memory_digest};
+    #[pymodule_export]
+    use crate::model::query::{
+        NodeSearch, define, describe, item, list_nodes, path, query, resolve_one, search,
+        search_nodes, suggest, term_definition, walk,
+    };
+    #[pymodule_export]
     use crate::model::{
-        Edge, Graph, Node, Step, column_id, reading_key, relation_key, split_reading,
+        Edge, Graph, Node, Step, column_id, file_key, key_part, reading_key, relation_key,
+        split_reading,
+    };
+    #[pymodule_export]
+    use crate::odcs::python::{odcs_check, odcs_export};
+    #[pymodule_export]
+    use crate::pledge::python::{
+        pledge_answer, pledge_check, pledge_finish, pledge_kind, pledge_normalise, pledge_offer,
+        pledge_opens, pledge_peek, pledge_read, pledge_verify,
+    };
+    #[pymodule_export]
+    use crate::proof::python::{
+        proof_audit, proof_check_openings, proof_commit, proof_miss_probability, proof_open,
+        proof_request, proof_sample_size, proof_seed,
+    };
+    #[pymodule_export]
+    use crate::redefine::python::{
+        redefine_apply, redefine_certificate, redefine_classify, redefine_render, redefine_sites,
     };
     #[pymodule_export]
     use crate::scan::python::scan_python_files;
     #[pymodule_export]
+    use crate::seedfiles::python::{seedfiles_find, seedfiles_load, seedfiles_read};
+    #[pymodule_export]
+    use crate::simulate::python::{simulate_apply, simulate_compare, simulate_parse};
+    #[pymodule_export]
+    use crate::snapshot::python::{SnapshotListing, snapshot_attributes};
+    #[pymodule_export]
+    use crate::spark::python::{
+        BundleFiles, bundle_looks_like, bundle_match, bundle_read, spark_looks_like, spark_read,
+    };
+    #[pymodule_export]
+    use crate::ssis::python::{ssis_is_ssis_file, ssis_read};
+    #[pymodule_export]
+    use crate::twin::python::{TwinData, TwinPlan, twin_noise, twin_solve};
+    #[pymodule_export]
+    use crate::usage::python::{
+        usage_aggregate, usage_bigquery_sql, usage_databricks_history_sql, usage_databricks_sql,
+        usage_history, usage_snowflake_history_sql, usage_snowflake_sql,
+    };
+    #[pymodule_export]
     use crate::vector::python::{VectorIndex, concept, terms};
+    #[pymodule_export]
+    use crate::whymoved::python::why_moved;
     #[pymodule_export]
     use crate::write::files::{real_directory, write_text};
     #[pymodule_export]
@@ -623,13 +746,24 @@ mod core_module {
             pyo3::types::PyFrozenSet::new(py, crate::model::RELATION_KINDS)?,
         )?;
         let order = pyo3::types::PyDict::new(py);
-        for kind in ["source", "model", "snapshot", "seed", "table"] {
+        for kind in ["source", "model", "snapshot", "seed", "table", "file"] {
             order.set_item(kind, crate::model::priority(kind))?;
         }
         module.add("RELATION_PRIORITY", order)?;
         crate::model::install_dataclass_metadata(py, module)?;
         crate::airflow::python::add_tables(module)?;
         crate::dagster::python::add_tables(module)?;
+        crate::handshake::python::add_constants(module)?;
+        crate::pledge::python::add_constants(module)?;
+        crate::attest::python::add_constants(module)?;
+        crate::hcl::python::install(module)?;
+        crate::glossary::python::add_constants(module)?;
+        crate::seedfiles::python::add_constants(module)?;
+        crate::layout::python::add_constants(module)?;
+        crate::layout::python::install(module)?;
+        crate::snapshot::python::add_constants(module)?;
+        crate::usage::python::add_constants(module)?;
+        crate::assure::python::add_constants(module)?;
         crate::yaml::python::add_exceptions(module)
     }
 }

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -33,27 +34,29 @@ def test_build_prints_what_it_found(
     lines = out.splitlines()
     assert lines[0] == f'Built {jaffle}'
     assert (
-        '  dbt          jaffle_shop (.)            5 models, 3 seeds, 24 tests, 1 exposure  '
+        '  dbt          jaffle_shop (.)            6 models, 3 seeds, 26 tests, 1 exposure  '
         '(ran dbt docs generate)' in lines
     )
-    assert '  duckdb       duckdb jaffle_shop.duckdb  9 relations  (dbt profile jaffle_shop)' in lines
+    assert '  duckdb       duckdb jaffle_shop.duckdb  10 relations  (dbt profile jaffle_shop)' in lines
     assert '  airflow      dags/jaffle_shop_daily.py  1 DAG, 6 tasks' in lines
-    assert '  lineage      32 of 32 columns of models and built tables (100%)' in lines
+    assert '  lineage      36 of 36 columns of models and built tables (100%)' in lines
     assert '  warnings     none' in lines
     assert any(
-        line.startswith('  wrote        graph.json, REPORT.md, graph.html, ontology.yml, explain.json to ')
+        line.startswith(
+            '  wrote        graph.json, REPORT.md, graph.html, ontology.yml, BRIEF.md, explain.json to '
+        )
         for line in lines
     )
 
     code, out, _ = run(capsys, 'build', str(jaffle), '--update')
     assert code == 0
-    assert '  reused       7 of 7 cached analyses' in out.splitlines()
+    assert '  reused       8 of 8 cached analyses' in out.splitlines()
 
     code, out, _ = run(capsys, 'build', '-C', str(jaffle), '--json', '-u')
     data = json.loads(out)
-    assert data['nodes']['model'] == 5
-    assert data['lineage'] == {'covered': 32, 'columns': 32}
-    assert data['cache'] == {'hits': 7, 'misses': 0}
+    assert data['nodes']['model'] == 6
+    assert data['lineage'] == {'covered': 36, 'columns': 36}
+    assert data['cache'] == {'hits': 8, 'misses': 0}
     assert {i['input'] for i in data['inputs']} == {'dbt', 'duckdb', 'airflow', 'definitions'}
 
 
@@ -62,9 +65,11 @@ def test_query_commands(jaffle_built_graph: Path, capsys: pytest.CaptureFixture[
     project = str(jaffle_built_graph)
     code, out, _ = run(capsys, 'impact', 'stg_payments.amount', '-C', project)
     assert code == 0
-    assert out.splitlines()[:2] == [
+    # The summary is the one --json and the MCP tool give; the text says which relations only join.
+    assert out.splitlines()[:3] == [
         'Downstream of stg_payments.amount (model, DOUBLE)',
-        '7 columns, 3 relations, 5 tests, 1 exposure, 2 tasks and 2 business terms downstream.',
+        '8 columns, 4 relations, 5 tests, 1 exposure, 2 tasks and 2 business terms downstream.',
+        '1 of the relations reads the column in a join or filter.',
     ]
     code, out, _ = run(capsys, '-C', project, 'trace', 'orders.amount', '--json')
     assert code == 0 and json.loads(out)['direction'] == 'upstream'
@@ -151,6 +156,152 @@ def test_build_options_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[
     (tmp_path / 'konstruct.toml').write_text('not = [toml')
     code, _, err = run(capsys, 'build', str(tmp_path))
     assert code == 1 and 'cannot read' in err
+
+
+def test_build_takes_dbt_vars(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``--vars`` as dbt takes it: a model a var enables is read, and text that is not a mapping
+    of vars is a usage error that says what is wrong."""
+    (tmp_path / 'models').mkdir()
+    (tmp_path / 'dbt_project.yml').write_text('name: shop\nprofile: shop\n')
+    (tmp_path / 'models' / 'orders.sql').write_text('select 1 as id')
+    (tmp_path / 'models' / 'claims.sql').write_text(
+        "{{ config(enabled=var('claims_enabled', false)) }}\nselect id from {{ ref('orders') }}"
+    )
+    code, out, _ = run(capsys, 'build', str(tmp_path), '--json')
+    assert code == 0 and json.loads(out)['nodes']['model'] == 1
+    code, out, _ = run(capsys, 'build', str(tmp_path), '--json', '--vars', '{"claims_enabled": true}')
+    assert code == 0 and json.loads(out)['nodes']['model'] == 2
+    graph = json.loads((tmp_path / 'konstruct-out' / 'graph.json').read_text())
+    assert graph['meta']['dbt_vars'] == {'claims_enabled': True}
+    for given, error in (
+        ('{claims_enabled: [', 'argument --vars: the value is not YAML or JSON: '),
+        ('claims_enabled', 'argument --vars: the value is a mapping of names to values'),
+        (
+            '{big: 99999999999999999999}',
+            'argument --vars: the value: big holds 99999999999999999999, outside',
+        ),
+        ('{rate: .nan}', 'argument --vars: the value: rate holds nan, which JSON cannot hold'),
+    ):
+        with pytest.raises(SystemExit) as exited:
+            run(capsys, 'build', str(tmp_path), '--vars', given)
+        assert exited.value.code == 2 and error in capsys.readouterr().err
+    # A repository's own konstruct.toml is an error that names it, not a traceback.
+    (tmp_path / 'konstruct.toml').write_text('[dbt]\nvars = { big = 99999999999999999999 }\n')
+    code, _, err = run(capsys, 'build', str(tmp_path))
+    assert code == 1 and '[dbt] vars: big holds 99999999999999999999, outside' in err
+    assert 'Traceback' not in err
+
+
+_TUVA_BOOLEAN_VAR = """{% macro tuva_boolean_var(name, default=false) %}
+    {%- set value = var(name, default) -%}
+    {%- if value is string -%}{% do return(value | lower in ('true', 'yes', '1')) %}{%- endif -%}
+    {% do return(var(name, default)) %}
+{% endmacro %}
+"""
+
+
+@pytest.mark.parametrize(
+    ('given', 'claims'),
+    [
+        ((), False),
+        (('--vars', '{claims_enabled: true}'), True),
+        # The macro's default is another var, as a mart's switch falls back on the project's.
+        (('--vars', '{tuva_marts_enabled: true}'), True),
+        (('--vars', '{tuva_marts_enabled: true, claims_enabled: false}'), False),
+        (('--vars', '{claims_enabled: "True"}'), True),
+        (('--vars', '{claims_enabled: "false"}'), False),
+    ],
+)
+def test_build_switches_a_model_by_a_macro_that_returns_a_var(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], given: tuple[str, ...], claims: bool
+) -> None:
+    """A model enabled by a macro that returns a var (``{% do return(var(name, default)) %}``), as
+    the Tuva Project's ``tuva_boolean_var`` does: the macro's call is the value it returns, read
+    with the vars ``--vars`` gives, so the model is in the graph exactly when they enable it, and
+    Konstruct knows it, so nothing is kept for want of a value."""
+    (tmp_path / 'models').mkdir()
+    (tmp_path / 'macros').mkdir()
+    (tmp_path / 'macros' / 'tuva_boolean_var.sql').write_text(_TUVA_BOOLEAN_VAR)
+    (tmp_path / 'dbt_project.yml').write_text(
+        'name: shop\nprofile: shop\nvars:\n  tuva_marts_enabled: false\n'
+    )
+    (tmp_path / 'models' / 'eligibility.sql').write_text('select 1 as person_id, 2 as plan_id')
+    (tmp_path / 'models' / 'claims.sql').write_text(
+        "{{ config(enabled=tuva_boolean_var('claims_enabled', var('tuva_marts_enabled', false))) }}\n"
+        "select person_id, plan_id as plan from {{ ref('eligibility') }}"
+    )
+    code, out, _ = run(capsys, 'build', str(tmp_path), '--json', *given)
+    assert code == 0
+    assert json.loads(out)['nodes']['model'] == (2 if claims else 1)
+    graph = json.loads((tmp_path / 'konstruct-out' / 'graph.json').read_text())
+    assert ('model.shop.claims' in {n['id'] for n in graph['nodes']}) is claims
+    assert [w for w in graph['warnings'] if 'whether dbt enables' in w] == []
+    if claims:
+        plan = [
+            e['target']
+            for e in graph['edges']
+            if e['source'] == 'model.shop.claims#plan' and e['kind'] == 'derived_from'
+        ]
+        assert plan == ['model.shop.eligibility#plan_id']
+
+
+def test_review_reads_both_sides_with_the_dbt_vars(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A change to a model only a var enables is reviewed once the var is given: the graph is
+    built with it, and the base is read with it too."""
+    from tests.test_history import commit, git
+
+    git(tmp_path, 'init', '-q', '-b', 'main')
+    (tmp_path / 'models').mkdir()
+    (tmp_path / 'dbt_project.yml').write_text('name: shop\nprofile: shop\n')
+    (tmp_path / 'models' / 'orders.sql').write_text('select 1 as id, 2 as amount')
+    gate = "{{ config(enabled=var('claims_enabled', false)) }}\n"
+    (tmp_path / 'models' / 'claims.sql').write_text(
+        gate + "select id, amount as total from {{ ref('orders') }}"
+    )
+    commit(tmp_path, 'Add the shop', 'Ada', '2026-01-05T10:00:00+00:00')
+    (tmp_path / 'models' / 'claims.sql').write_text(gate + "select id from {{ ref('orders') }}")
+    reviewed = ['-q', '-C', str(tmp_path), 'review', '--base', 'HEAD', '--json']
+    code, out, _ = run(capsys, *reviewed)
+    assert code == 0 and json.loads(out)['diff']['counts']['removed'] == 0
+    code, out, _ = run(capsys, *reviewed, '--vars', '{claims_enabled: true}')
+    assert code == 0 and json.loads(out)['diff']['counts']['removed'] == 1
+
+
+@pytest.mark.parametrize('given', [['--vars', '{claims_enabled: true}'], []])
+def test_review_builds_without_dbt_or_warehouses_when_asked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, given: list[str]
+) -> None:
+    """The build review makes, for --vars or for a project with no graph yet, runs no dbt and
+    connects to no warehouse with --no-dbt and --no-warehouse, even in a trusted project."""
+    from konstruct.interfaces.project import Project
+    from tests.test_history import commit, git
+
+    git(tmp_path, 'init', '-q', '-b', 'main')
+    (tmp_path / 'models').mkdir()
+    (tmp_path / 'dbt_project.yml').write_text('name: shop\nprofile: shop\n')
+    (tmp_path / 'models' / 'orders.sql').write_text('select 1 as id')
+    commit(tmp_path, 'Add the shop', 'Ada', '2026-01-05T10:00:00+00:00')
+    monkeypatch.setenv('KONSTRUCT_TRUST_CONFIG', '1')
+    builds: list[dict[str, Any]] = []
+    real = Project.build
+
+    def build(self: Project, **options: Any) -> Any:
+        builds.append(options)
+        return real(self, **options)
+
+    monkeypatch.setattr(Project, 'build', build)
+    reviewed = ['-q', '-C', str(tmp_path), 'review', '--base', 'HEAD', '--json', *given]
+    code, _, _ = run(capsys, *reviewed, '--no-dbt', '--no-warehouse')
+    assert code == 0
+    assert [(b.get('run_dbt'), b.get('warehouses')) for b in builds] == [(False, False)]
+    builds.clear()
+    code, _, _ = run(capsys, *reviewed)
+    assert code == 0
+    assert [(b.get('run_dbt'), b.get('warehouses', True)) for b in builds] == (
+        [(None, True)] if given else []
+    )
 
 
 def test_empty_project(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -408,7 +559,8 @@ def test_check_sql(
     for strict, expected in (([], 0), (['--strict'], 1)):
         monkeypatch.setattr(sys, 'stdin', io.StringIO(retired))
         code, out, _ = run(capsys, *project, '-', *strict)
-        assert (code, out.splitlines()[0]) == (expected, '0 errors, 1 warning, 0 notes in 1 statement.')
+        # The query is checked as written: the retired column computes what Net revenue's does.
+        assert (code, out.splitlines()[0]) == (expected, '0 errors, 1 warning, 1 note in 1 statement.')
     query.write_text(
         'select p.customer_id, p.returned from (pivot raw.orders on status using sum(amount) group by customer_id) p'
     )
@@ -526,7 +678,8 @@ def test_a_hook_that_finds_the_files_unchanged_loads_neither_the_sql_parser_nor_
     edit = json.dumps({'cwd': str(project), 'tool_input': {'file_path': str(staging)}})
     hook = 'from konstruct.interfaces.cli import main\nmain(["hook", "post-edit"])'
     first, loaded = loaded_by(hook, edit)
-    assert {'sqlglot', 'jinja2', 'konstruct.engine.build'} <= loaded and 'mcp' not in loaded
+    # The renderer is in the core, so jinja2 is never loaded, here or on the build path.
+    assert {'sqlglot', 'konstruct.engine.build'} <= loaded and loaded.isdisjoint({'mcp', 'jinja2'})
     again, loaded = loaded_by(hook, edit)
     assert again == first and 'Konstruct gate passed' in first[0]
     assert loaded.isdisjoint({'sqlglot', 'jinja2', 'mcp', 'konstruct.engine.build'})
@@ -546,3 +699,28 @@ def test_every_hint_names_a_command_the_parser_accepts() -> None:
     assert hints
     for hint in hints:
         parser().parse_args(shlex.split(re.sub(r'\{[^}]*\}', 'orders', hint)))
+
+
+def test_conform(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from tests.test_checksql import make_shop
+
+    make_shop(tmp_path)
+    layer = tmp_path / 'layer.sql'
+    layer.write_text(
+        'CREATE SEMANTIC VIEW v TABLES (o AS shop.raw.orders PRIMARY KEY (order_id)) '
+        'METRICS (o.total AS SUM(o.no_such_column));'
+    )
+    code, out, _ = run(capsys, '-C', str(tmp_path), 'conform', str(layer))
+    assert code == 1
+    assert 'metric total  column-missing' in out
+    code, out, _ = run(capsys, '-C', str(tmp_path), 'conform', str(layer), '--json')
+    assert code == 1
+    data = json.loads(out)
+    assert data['format_version'] == 1 and data['summary']['column_missing'] >= 1
+    clean = tmp_path / 'clean.sql'
+    clean.write_text('CREATE SEMANTIC VIEW v TABLES (o AS shop.raw.orders PRIMARY KEY (order_id));')
+    assert run(capsys, '-C', str(tmp_path), 'conform', str(clean))[0] == 0
+    code, _, err = run(capsys, '-C', str(tmp_path), 'conform')
+    assert code == 2 and 'give a file or folder' in err
+    code, _, err = run(capsys, '-C', str(tmp_path), 'conform', str(clean), '--view', 'x')
+    assert code == 2 and '--warehouse' in err

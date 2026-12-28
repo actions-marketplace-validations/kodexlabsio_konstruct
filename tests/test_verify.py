@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -180,6 +182,7 @@ def test_runs_are_reproducible_and_seeded(project: Project) -> None:
     second = run(project, seed=7).to_dict()
     for data in (first, second):
         data.pop('seconds')
+        data.pop('ontology_seconds')
         for model in data['models']:
             model.pop('seconds')
     assert first == second
@@ -220,6 +223,31 @@ def test_only_a_single_query_that_reads_is_run(sql: str, dialect: str) -> None:
 )
 def test_queries_that_only_read_are_run(sql: str) -> None:
     assert read_only_query(sql).sql()
+
+
+def test_the_candidates_resolve_the_default_schema_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The catalog and schema a SQL file's unqualified names resolve to are the project's, so they
+    are found once for every table a SQL file builds, not once for each: each finding walks every
+    relation, which made a project of thousands of SQL files take seconds."""
+    from konstruct.analysis import verify as module
+
+    (tmp_path / 'sql').mkdir()
+    for i in range(20):
+        (tmp_path / 'sql' / f't{i}.sql').write_text(f'create table t{i} as select {i} as a')
+    project = Project(tmp_path)
+    project.build()
+    calls: list[int] = []
+    found = module.defaults
+
+    def counted(graph: Graph) -> tuple[str | None, str | None]:
+        calls.append(1)
+        return found(graph)
+
+    monkeypatch.setattr(module, 'defaults', counted)
+    assert len(module.candidates(project.graph, tmp_path)) == 20
+    assert len(calls) == 1
 
 
 def test_every_run_goes_through_the_read_only_check() -> None:
@@ -413,8 +441,8 @@ def test_verify_on_postgres_with_dbt(tmp_path: Path) -> None:
         result = project.verify(warehouse=dsn)
         totals = result.totals()
         assert result.warehouse.startswith('postgres database')
-        assert totals['models'] == 5 and totals['skipped'] == 0
-        assert totals['confirmed'] == totals['claimed'] == 31
+        assert totals['models'] == 6 and totals['skipped'] == 0
+        assert totals['confirmed'] == totals['claimed'] == 35
         assert totals['unexplained'] == 0
         with psycopg.connect(dsn) as con:
             leftovers = con.execute("select count(*) from pg_class where relname like 'kp_%'").fetchone()
@@ -791,3 +819,131 @@ def test_models_cannot_reach_files_urls_or_extensions(tmp_path: Path) -> None:
     )
     [model] = run(project).models
     assert model.skipped is not None and 'access' in model.skipped.lower()
+
+
+def test_no_statement_can_attach_the_warehouse_again_with_writes(tmp_path: Path) -> None:
+    """The sandbox allows the warehouse's file, so DETACH and a second ATTACH would write to it:
+    every statement run is first checked to be one query that reads."""
+    import hashlib
+
+    from konstruct.analysis.conflict_data import SeedEngine
+
+    path = tmp_path / 'w.duckdb'
+    con = duckdb.connect(str(path))
+    con.execute('create table orders as select 1 as id')
+    con.close()
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    for engine in (DuckDBEngine(path), SeedEngine(path, tmp_path, {})):
+        for statement in (
+            f'DETACH {engine.database}',
+            f"ATTACH '{path}' AS again",
+            'CREATE TABLE w.main.planted AS SELECT 2',
+            'SELECT 1; DETACH w',
+        ):
+            with pytest.raises(ValueError, match='only'):
+                engine.run(statement)
+        assert engine.run('SELECT count(*) FROM w.main.orders')[1] == [(1,)]
+        engine.close()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == before
+    assert not Path(f'{path}.wal').exists()
+
+
+@pytest.mark.parametrize(
+    ('dialect', 'sql', 'expected'),
+    [
+        pytest.param(
+            'postgres', 'SELECT 7 / 2, -7 / 2, 7.0 / 2', (3, -3, 3.5), id='postgres divides integers'
+        ),
+        pytest.param(
+            'postgres',
+            "SELECT INTERVAL '1 day' / 2, (TIMESTAMP '2024-01-02' - TIMESTAMP '2024-01-01') / 2",
+            (dt.timedelta(hours=12), dt.timedelta(hours=12)),
+            id='an interval divided stays an interval',
+        ),
+        pytest.param(
+            'postgres',
+            "SELECT (CAST(x AS TIMESTAMP) - CAST(x AS TIMESTAMP) + INTERVAL '2 days') / 2 "
+            "FROM (SELECT '2024-01-01' AS x) AS t",
+            (dt.timedelta(days=1),),
+            id='an interval made from columns',
+        ),
+        pytest.param('sqlite', 'SELECT 7 / 2, 1 / 0', (3, None), id='sqlite divides by zero to NULL'),
+        pytest.param('duckdb', 'SELECT 7 / 2', (3.5,), id='duckdb divides to a fraction'),
+    ],
+)
+def test_a_division_keeps_its_dialects_meaning_in_duckdb(
+    dialect: str, sql: str, expected: tuple[Any, ...]
+) -> None:
+    """Translated to DuckDB, a division means what it means in the dialect it was written in: an
+    integer by an integer gives an integer where the dialect says so, an interval stays an
+    interval, and a division by zero gives NULL where the dialect's does."""
+    translated, _ = rewrite(sql, {}, None, None, dialect, 'duckdb')
+    assert duckdb.connect().execute(translated).fetchone() == expected, translated
+
+
+def test_verify_and_the_effect_run_a_dialects_divisions_in_duckdb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model written for Postgres, whose divisions are of integers and of an interval, run in
+    DuckDB by verify and by the data effect: both run it, with Postgres's meaning."""
+    from tests.test_history import commit, git
+
+    con = duckdb.connect(str(tmp_path / 'shop.duckdb'))
+    con.execute('create schema raw')
+    con.execute(
+        "create table raw.orders as select i as id, i * 5 as amount, timestamp '2024-01-01' + "
+        'to_days(i) as placed from range(1, 5) t(i)'
+    )
+    con.close()
+    model = (
+        'create table main.spans as select id, amount / {d} as part, '
+        "(placed - timestamp '2024-01-01') / {d} as since from raw.orders\n"
+    )
+    git(tmp_path, 'init', '-q', '-b', 'main')
+    (tmp_path / '.gitignore').write_text('konstruct-out/\n*.duckdb\n*.wal\n')
+    (tmp_path / 'spans.sql').write_text(model.format(d=2))
+    commit(tmp_path, 'Add spans', 'Ada', '2026-01-05T10:00:00+00:00')
+    git(tmp_path, 'tag', 'v1')
+    (tmp_path / 'spans.sql').write_text(model.format(d=4))
+    commit(tmp_path, 'Quarter the spans', 'Ada', '2026-02-01T10:00:00+00:00')
+    project = Project(tmp_path)
+    project.build()
+    monkeypatch.setattr(DuckDBEngine, 'read_dialect', property(lambda self: 'postgres'))
+    checked = verify(project.graph, project.root, tmp_path / 'shop.duckdb')
+    (spans,) = [m for m in checked.models if m.label.endswith('spans')]
+    assert spans.skipped is None and spans.rows == 4
+    notes = project.effect('v1')
+    effects = {c.headline(): c.effect for c in notes.changes}
+    part = effects['spans.part: formula changed']
+    assert part is not None and part.skipped is None
+    (column,) = part.columns
+    assert (column.total_before, column.total_after) == (
+        sum(i * 5 // 2 for i in range(1, 5)),
+        sum(i * 5 // 4 for i in range(1, 5)),
+    )
+    since = effects['spans.since: formula changed']
+    assert since is not None and since.skipped is None, since
+
+
+def test_an_interval_not_written_as_one_is_divided_as_one_in_duckdb() -> None:
+    """A division of what the SQL shows may be an interval (an aggregate, a coalesce or a subquery
+    of a difference of times) keeps `/`; one of an interval column, which the SQL cannot show, is
+    run again with `/` when DuckDB refuses `//` on it."""
+    from konstruct.analysis.verify import _run
+
+    con = duckdb.connect()
+    con.execute(
+        "create table t as select timestamp '2024-01-01' as s, timestamp '2024-01-02' as e, "
+        "interval '1 day' as iv"
+    )
+    half = dt.timedelta(hours=12)
+    for expression in (
+        'avg(e - s) / 2',
+        "coalesce(max(e - s), interval '0 hours') / 2",
+        '(select max(e - s) from t) / 2',
+        'max(iv) / 2',
+    ):
+        translated, _ = rewrite(f'select {expression} as x from t', {}, None, None, 'postgres', 'duckdb')
+        assert _run(con, translated) == (['x'], [(half,)]), translated
+    integers, _ = rewrite('select 7 / 2 as x', {}, None, None, 'postgres', 'duckdb')
+    assert _run(con, integers) == (['x'], [(3,)])

@@ -141,6 +141,95 @@ _NOT_SENSITIVE = frozenset(
 )
 
 
+PERSONAL_WORDS = frozenset(
+    'ssn dob mail tel mobile pwd pin cvv otp jwt cookie hash salt iban passport postcode kin mrn '
+    'blood lat lon lng latitude longitude'.split()
+)  # fmt: skip
+"""Whole words of a column's name that say it holds personal data or a secret."""
+
+SPECIAL_WORDS = frozenset(
+    'diagnosis diagnoses hiv gender sex ethnicity ethnic race religion religious salary income '
+    'health medical disability nationality orientation biometric genetic criminal political '
+    'union'.split()
+)  # fmt: skip
+"""Whole words that name the special categories of personal data, and pay."""
+
+QUALIFIED_WORDS = frozenset('ip zip city street owner contact'.split())
+"""Whole words that name personal data unless a qualifier follows that says the column is about
+the kind of thing and not the thing (``city_tier``, ``ip_version``, ``zip_type``)."""
+
+PERSONAL_PARTS = (
+    'email phone address birth passw secret token apikey postal firstname lastname fullname surname '
+    'forename middlename maidenname nickname username'.split()
+)
+"""Parts of a column's name that say the same, wherever they fall in it. ``address`` takes a
+qualifier as :data:`QUALIFIED_WORDS` do (``address_type``)."""
+
+CONTEXT_WORDS = frozenset('name account card key'.split())
+"""Whole words that name personal data or a secret unless the column is about something else:
+the word before is one of :data:`BENIGN_BEFORE` (``product_name``) or one of :data:`QUALIFIERS`
+follows (``card_type``). A benign word further away does not count: ``product_owner_name`` is a
+person's name."""
+
+BENIGN_BEFORE = frozenset(
+    'type kind category class status tier level group method plan segment country product file '
+    'table column schema database brand item currency language model event campaign channel source '
+    'store department project region team sort partition idempotency cluster shard primary foreign '
+    'surrogate cache'.split()
+)  # fmt: skip
+"""Words that, right before a context word, say the column is about something else."""
+
+QUALIFIERS = frozenset('type kind category class status tier level group method plan segment version'.split())
+"""Words that, right after a word that names personal data, say the column describes its kind."""
+
+PHRASES = (
+    ('social', 'security'),
+    ('credit', 'score'),
+    ('license', 'plate'),
+    ('licence', 'plate'),
+    ('user', 'agent'),
+    ('vat', 'number'),
+    ('vat', 'no'),
+    ('vat', 'id'),
+    ('vat', 'code'),
+)
+"""Words that name personal data only side by side."""
+
+ID_WORDS = frozenset('device session national tax patient driver licence license'.split())
+"""Words that make an ``id`` personal (``device_id``, ``tax_id``)."""
+
+
+def looks_sensitive(name: str) -> bool:
+    """Whether a column's *name* says it holds personal data, a special category of it or a secret
+    (``customer_email``, ``apiKey``, ``password_hash``, ``FullName``, ``diagnosis``). A heuristic,
+    and the last net behind what marks a column sensitive: it guesses from whole words, so it misses
+    names it does not know and flags some it should not. It leans to flagging."""
+    spaced = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', name)
+    raw = [w for w in re.split(r'[^a-z0-9]+', spaced.lower()) if w]
+    words = [w.removesuffix('s') if len(w) > 3 else w for w in raw]
+    if any(
+        pair == tuple(words[i : i + 2]) or pair == tuple(raw[i : i + 2])
+        for i in range(len(raw))
+        for pair in PHRASES
+    ):
+        return True
+    for i, word in enumerate(words):
+        forms = {word, raw[i]}
+        before = words[i - 1] if i else ''
+        after = words[i + 1] if i + 1 < len(words) else ''
+        if forms & (PERSONAL_WORDS | SPECIAL_WORDS):
+            return True
+        if forms & QUALIFIED_WORDS and after not in QUALIFIERS:
+            return True
+        if forms & CONTEXT_WORDS and before not in BENIGN_BEFORE and after not in QUALIFIERS:
+            return True
+        for part in PERSONAL_PARTS:
+            if part in raw[i] and not (part == 'address' and after in QUALIFIERS):
+                return True
+    every = {*words, *raw}
+    return 'id' in every and bool(every & ID_WORDS)
+
+
 _CALL = re.compile(r'([A-Za-z_][A-Za-z0-9_$]*)\s*\(')
 
 
@@ -1606,6 +1695,7 @@ def _vanished(
     either is the base built, from its files alone (and kept in :func:`base_cache`); when
     it cannot be, each sign is a finding, and so is a term the change leaves alone that the base
     does not have, as a base whose files Konstruct did not read in full would not."""
+    from konstruct.inputs.dbt import built_vars
     from konstruct.plugins.api import Finding
 
     graph = analysis.graph
@@ -1613,11 +1703,16 @@ def _vanished(
     blind = analysis.blind_reads(touched)
     if not unbound and not blind:
         return []
-    previous = base_graph(root, ref, base_cache())
+    previous = base_graph(root, ref, base_cache(), vars=built_vars(graph), head=graph.meta)
+    # A data file the base holds as a pointer, or that a filter stores as other text, is not read
+    # there though the head reads the real file: what the base's columns were is not known.
+    unread = [str(n) for n in (previous.meta.get('unread_files') or [])] if previous is not None else []
     found: list[Finding] = []
     for term, column in unbound:
         if previous is None:
             why = 'Konstruct cannot build the base'
+        elif unread:
+            why = f"Konstruct cannot read the base's data file {unread[0]} (it is not the data)"
         elif term.id not in previous.nodes and not _changed_file(files, term.path):
             why = 'the base, built from its files, has no such term'
         else:
@@ -1667,6 +1762,8 @@ def _vanished(
             what = 'which may hold sensitive data at the base (Konstruct cannot build the base to tell)'
         elif held.get(source):
             what = f'which holds {", ".join(held[source])} data at the base'
+        elif unread:
+            what = f"which may hold sensitive data at the base (Konstruct cannot read the base's data file {unread[0]})"
         else:
             continue
         found.append(
@@ -1693,7 +1790,14 @@ def base_cache() -> Path | None:
     return snapshot.user_cache('base')
 
 
-def base_graph(root: Path, ref: str, cache: Path | None = None) -> Graph | None:
+def base_graph(
+    root: Path,
+    ref: str,
+    cache: Path | None = None,
+    *,
+    vars: Mapping[str, Any] | None = None,
+    head: Mapping[str, Any] | None = None,
+) -> Graph | None:
     """The project's graph as it is at ``ref``, built from its files alone in a temporary
     directory, or None when the commit or its configuration cannot be read or the build fails.
 
@@ -1702,17 +1806,28 @@ def base_graph(root: Path, ref: str, cache: Path | None = None) -> Graph | None:
     would change. A symbolic link whose target, followed within the commit, is a regular file of
     the project is written as that file; any other link, and a submodule, is left out. With
     ``cache``, the graph is kept there, by repository, work tree, commit, the project's directory
-    in it and the versions :func:`konstruct.engine.snapshot.cache_name` covers, and read back
+    in it, the versions :func:`konstruct.engine.snapshot.cache_name` covers and the ``vars`` its
+    dbt projects are read with (:func:`konstruct.inputs.dbt.built_vars`), the target environment
+    (:func:`konstruct.inputs.dbt.target_environment`) and what it takes from ``head``, and read back
     instead of built again; where the files do not name the repository as git does, it is built
-    every time."""
+    every time.
+
+    ``head`` is the ``meta`` of the head's graph: the base is read in the dialect its build was
+    given with ``--dialect`` (:func:`konstruct.inputs.dialect.option_dialect`) and each project
+    without a profile for the adapters its build took from the repository's files
+    (:func:`konstruct.inputs.dialect.inferred_of`), as the temporary directory holds neither the
+    files above the project nor its git directory."""
     import tempfile
 
     from konstruct.analysis.diff import DiffError
     from konstruct.core.formats import FormatError
     from konstruct.engine.build import build
     from konstruct.engine.config import ConfigError, load_config
+    from konstruct.inputs.dialect import inferred_of, option_dialect
 
-    located = _located(root, ref)
+    dialect = option_dialect(head or {})
+    inferred = inferred_of(head or {})
+    located = _located(root, ref, vars, (dialect, inferred.records()))
     if located is None:
         return None
     top, commit, prefix, name = located
@@ -1725,9 +1840,12 @@ def base_graph(root: Path, ref: str, cache: Path | None = None) -> Graph | None:
     with tempfile.TemporaryDirectory(prefix='konstruct-base-') as scratch:
         tree = Path(scratch) / 'tree'
         try:
-            snapshot.write_tree(top, commit, prefix, tree)
+            held = snapshot.write_tree(top, commit, prefix, tree)
             config = load_config(tree / prefix, Path(scratch) / 'out', trusted=False)
-            config.override(run_dbt=False, warehouses=False)
+            config.tracked = held
+            config.unread = held.unread
+            config.override(run_dbt=False, warehouses=False, vars=vars, dialect=dialect)
+            config.inferred = inferred
             config.html = config.report = False
             graph = build(config).graph
         except (DiffError, ConfigError, OSError, ValueError):
@@ -1746,11 +1864,30 @@ def base_graph(root: Path, ref: str, cache: Path | None = None) -> Graph | None:
     return graph
 
 
-def _located(root: Path, ref: str) -> tuple[Path, str, Path, str | None] | None:
+def _located(
+    root: Path,
+    ref: str,
+    vars: Mapping[str, Any] | None = None,
+    reading: tuple[str | None, list[dict[str, Any]]] = (None, []),
+) -> tuple[Path, str, Path, str | None] | None:
     """The repository's top, the commit ``ref`` names, the project's directory in the repository
     and the file of the commit's graph in the cache (:func:`konstruct.engine.snapshot.cache_name`),
-    None where it is not cached, or None when git cannot tell."""
-    found = snapshot.cache_name(root, ref)
+    None where it is not cached, or None when git cannot tell. ``reading`` is the dialect the base
+    is given and the adapters the repository's files named (:meth:`Inference.records
+    <konstruct.inputs.dialect.Inference.records>`)."""
+    # The vars, and the dialect and adapters, only where there are any, so a base built without
+    # them keeps its name. The target environment always: it chooses the target the models are
+    # read for.
+    from konstruct.core import jsonio
+    from konstruct.inputs import dbt
+
+    found = snapshot.cache_name(
+        root,
+        ref,
+        jsonio.dumps(dbt.target_environment(root), sort_keys=True),
+        *([jsonio.dumps(vars, sort_keys=True)] if vars else []),
+        *([jsonio.dumps(list(reading), sort_keys=True)] if any(reading) else []),
+    )
     if found is None:
         return None
     return (*found[:3], f'{found[3]}.json' if found[3] is not None else None)

@@ -19,26 +19,39 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
-import posixpath
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, cast
 
-from konstruct import __version__
+from konstruct import __version__, _core
 
-_REGULAR = (b'100644', b'100755')
-_LINK = b'120000'
-_HOPS = 40
-"""The most links followed to reach a file, as the kernel allows."""
+LFS_POINTER: bytes = _core.SNAPSHOT_LFS_POINTER
+"""What a Git LFS pointer starts with: the file's text is a pointer to the data, not the data."""
+
+
+class Held(frozenset[str]):
+    """The files a commit holds under the project, as paths from it, that a build of the tree reads
+    as the files git tracks."""
+
+    unread: frozenset[str] = frozenset()
+    """The data files it holds that are not the data: a filter stores them as other text, or
+    they are a Git LFS pointer. A build of the tree does not read them, and notes a read of one."""
 
 
 def write_tree(
-    top: Path, ref: str, prefix: Path, tree: Path, present: dict[str, bytes] | None = None
-) -> None:
+    top: Path,
+    ref: str,
+    prefix: Path,
+    tree: Path,
+    present: dict[str, bytes] | None = None,
+    only: Callable[[str], bool] | None = None,
+) -> Held:
     """Write the files under ``prefix`` of the commit ``ref`` names in the repository at ``top``
     into ``tree``, at the same paths: every regular file, and each symbolic link whose target,
     followed within the commit, is a regular file under ``prefix``.
@@ -46,7 +59,18 @@ def write_tree(
     ``tree`` is a new directory, unless ``present`` is given: then it is the tree this function
     wrote before, with the blob of each file it holds, and only what differs is written or
     removed, so writing the commits of a range one after another costs what changed between them.
-    ``present`` is brought up to date.
+    ``present`` is brought up to date. With ``only``, given each file's path from ``prefix``, just
+    the files it chooses are written and returned, so a reader that needs a few files of a commit
+    does not read the rest (a project's data, which may be large); a link to a file it chooses is
+    still followed through the files it does not.
+
+    Returns the files the commit itself holds under ``prefix``, as paths from it: the regular
+    files, not the links, which are written as the files they name. A build of the tree takes
+    these as the files git tracks (``Config.tracked``), which a tree with no ``.git`` cannot say.
+    A file whose name is not text (bytes that are not UTF-8) is written but is not one a query can
+    name, and a data file whose content a ``filter`` attribute changes in a working tree (Git LFS
+    keeps a pointer in the commit) is the stored text, not the data: neither is returned among the
+    files, and the data files of the second kind are in its ``unread``.
 
     Raises:
         konstruct.analysis.diff.DiffError: git cannot list or read the commit.
@@ -58,36 +82,25 @@ def write_tree(
     git = ['git', '--literal-pathspecs', '-C', str(top)]
     where = [] if str(prefix) == '.' else ['--', prefix.as_posix()]
     listing = subprocess.run(
-        [*git, 'ls-tree', '-r', '-z', '--full-tree', f'{ref}^{{commit}}', *where], capture_output=True
+        [*git, 'ls-tree', '-r', '-z', '-l', '--full-tree', f'{ref}^{{commit}}', *where], capture_output=True
     )
     if listing.returncode != 0:
         raise DiffError(f'git cannot list {ref}: {listing.stderr.decode(errors="replace").strip()}')
     scope = '' if str(prefix) == '.' else prefix.as_posix().rstrip('/') + '/'
-    files: dict[str, bytes] = {}
-    links: dict[str, bytes] = {}
-    for record in listing.stdout.split(b'\0'):
-        info, _, raw = record.partition(b'\t')
-        fields = info.split()
-        if len(fields) != 3 or fields[1] != b'blob':
-            continue
-        name = raw.decode('utf-8', 'surrogateescape')
-        if not _safe(name) or not name.startswith(scope):
-            continue
-        if fields[0] in _REGULAR:
-            files[name] = fields[2]
-        elif fields[0] == _LINK:
-            links[name] = fields[2]
-    read = _read(git, list(links.values()))
-    targets = {name: read[blob].decode('utf-8', 'surrogateescape') for name, blob in links.items()}
-    for name in links:
-        found = _follow(name, targets, files, scope)
-        if found is not None:
-            files[name] = files[found]
+    # A directory whose name is not text holds no file that is: nothing is under it.
+    commit = _core.SnapshotListing(listing.stdout if _is_text(scope) else b'', scope)
+    changed = filtered(top, ref, commit.keep(only))
+    pointed = _read(git, commit.pointers(changed))
+    held_names, unread = commit.settle(changed, pointed)
+    held = Held(held_names)
+    held.unread = frozenset(unread)
+    commit.follow(_read(git, commit.links(only)))
     if present is None:
         # A new directory, so nothing in it is a link that could lead elsewhere.
         tree.mkdir(parents=True)
         present = {}
-    for name in sorted(set(present) - set(files)):
+    removed, planned = commit.plan(present)
+    for name in removed:
         gone = tree.joinpath(*name.split('/'))
         gone.unlink(missing_ok=True)
         del present[name]
@@ -96,47 +109,71 @@ def write_tree(
             if folder == tree or not folder.is_relative_to(tree) or any(folder.iterdir()):
                 break
             folder.rmdir()
-    wanted = {name: blob for name, blob in files.items() if present.get(name) != blob}
-    contents = _read(git, sorted(set(wanted.values())))
-    for name, blob in sorted(wanted.items()):
-        target = tree.joinpath(*name.split('/'))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.unlink(missing_ok=True)
-        # A new file, never one already there that could be a link to elsewhere.
-        with target.open('xb') as handle:
-            handle.write(contents[blob])
-        present[name] = blob
+    wanted = dict(planned)
+    # Each blob is written as it is read, so no more than one file is held at a time.
+    for blob, content in _stream(git, list(wanted)):
+        for name in wanted[blob]:
+            target = tree.joinpath(*name.split('/'))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.unlink(missing_ok=True)
+            # A new file, never one already there that could be a link to elsewhere.
+            with target.open('xb') as handle:
+                handle.write(content)
+            present[name] = blob
+    return held
 
 
-def _safe(name: str) -> bool:
-    return bool(name) and not any(part in ('', '.', '..') or '\\' in part for part in name.split('/'))
+def filtered(top: Path, ref: str, names: list[str]) -> set[str]:
+    """The ``names`` (paths from the repository's root) that a ``filter`` attribute of the commit
+    ``ref`` gives other content in a working tree than the blob the commit holds (Git LFS, a
+    smudge filter), so the blob is not the file. The commit's own attributes are read through an
+    index of it kept in a scratch file, which every git can do (``check-attr --source`` is
+    newer); every name where git cannot say, as a blob is not taken for a file that is not known
+    to be one."""
+    if not names:
+        return set()
+    with tempfile.TemporaryDirectory(prefix='konstruct-attr-') as scratch:
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(scratch) / 'index')}
+        loaded = subprocess.run(
+            ['git', '-C', str(top), 'read-tree', f'{ref}^{{commit}}'],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        listing = subprocess.run(
+            ['git', '-C', str(top), 'check-attr', '--cached', '-z', '--stdin', 'filter'],
+            input=b''.join(n.encode('utf-8') + b'\0' for n in names),
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+    if loaded.returncode != 0 or listing.returncode != 0:
+        return set(names)
+    return _core.snapshot_attributes(listing.stdout)
 
 
-def _follow(name: str, targets: dict[str, str], files: dict[str, bytes], scope: str) -> str | None:
-    """The regular file under ``scope`` that the link ``name`` leads to through the commit's own
-    links, or None when it leads outside, to a directory, nowhere, or round in a loop."""
-    for _ in range(_HOPS):
-        target = targets[name]
-        if target.startswith('/'):
-            return None
-        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
-        if not _safe(resolved) or not resolved.startswith(scope):
-            return None
-        if resolved in files:
-            return resolved
-        if resolved not in targets:
-            return None
-        name = resolved
-    return None
+def _is_text(name: str) -> bool:
+    """Whether ``name`` is UTF-8, as the name of a file in a pattern must be."""
+    try:
+        name.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _read(git: list[str], blobs: list[bytes]) -> dict[bytes, bytes]:
-    """The content of each blob, from one ``git cat-file --batch``, fed from another thread so
-    that neither side waits on the other."""
+    """The content of each blob, from one ``git cat-file --batch``."""
+    return dict(_stream(git, blobs))
+
+
+def _stream(git: list[str], blobs: list[bytes]) -> Iterator[tuple[bytes, bytes]]:
+    """Each blob and its content, in order, from one ``git cat-file --batch`` fed from another
+    thread so that neither side waits on the other, each read only once the one before it has
+    been taken."""
     from konstruct.analysis.diff import DiffError
 
     if not blobs:
-        return {}
+        return
     process = subprocess.Popen([*git, 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     stdin, stdout = cast(IO[bytes], process.stdin), cast(IO[bytes], process.stdout)
 
@@ -148,19 +185,18 @@ def _read(git: list[str], blobs: list[bytes]) -> dict[bytes, bytes]:
 
     writer = threading.Thread(target=feed, daemon=True)
     writer.start()
-    found: dict[bytes, bytes] = {}
     try:
         for blob in blobs:
             header = stdout.readline().split()
             if len(header) != 3 or header[0] != blob or header[1] != b'blob':
                 raise DiffError(f'git cannot read {blob.decode()}')
-            found[blob] = stdout.read(int(header[2]))
+            content = stdout.read(int(header[2]))
             stdout.read(1)
+            yield blob, content
     finally:
-        writer.join()
         stdout.close()
         process.wait()
-    return found
+        writer.join()
 
 
 def user_cache(name: str) -> Path | None:

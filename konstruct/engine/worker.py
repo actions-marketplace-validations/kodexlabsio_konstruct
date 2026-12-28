@@ -13,14 +13,13 @@ import signal
 import sys
 from typing import Any
 
-import orjson
-
+from konstruct.core import jsonio
 from konstruct.core.sql import analyse
 
 
 def run(job: list[Any]) -> list[dict[str, Any]]:
     """One model's lineage as plain data."""
-    sql, dialect, schema, catalog, database, target, guessed = job
+    sql, dialect, schema, catalog, database, target, guessed, base = job
     return [
         s.to_dict()
         for s in analyse(
@@ -31,6 +30,7 @@ def run(job: list[Any]) -> list[dict[str, Any]]:
             default_catalog=catalog,
             default_db=database,
             target=target,
+            base=base,
         )
     ]
 
@@ -40,7 +40,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     for line in sys.stdin.buffer:
         if line.strip():
-            sys.stdout.buffer.write(orjson.dumps([run(job) for job in orjson.loads(line)]) + b'\n')
+            sys.stdout.buffer.write(jsonio.dumps([run(job) for job in jsonio.loads(line)]).encode() + b'\n')
             sys.stdout.buffer.flush()
 
 

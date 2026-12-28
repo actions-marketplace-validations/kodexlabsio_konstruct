@@ -15,10 +15,11 @@ import pytest
 import yaml
 from mcp import Client, MCPError, StdioServerParameters
 
-from konstruct import Project
+from konstruct import Project, __version__
 from konstruct.core.graph import Graph
 from konstruct.interfaces import toolkit
 from konstruct.interfaces.mcp_server import INSTRUCTIONS, UNTRUSTED_CONTENT, build_server
+from konstruct.outputs.html import VIEWS, view_html
 
 pytestmark = pytest.mark.dbt
 
@@ -38,12 +39,17 @@ async def _exercise(client: Client) -> None:
         'search',
         'describe',
         'conflicts',
+        'conform',
         'define',
+        'brief',
         'ontology',
         'entity',
         'metric',
+        'benchmark_metric',
         'relate',
+        'joins',
         'compile_metric',
+        'redefine_plan',
         'explain',
         'history',
         'path',
@@ -51,9 +57,13 @@ async def _exercise(client: Client) -> None:
         'diff',
         'gate',
         'check_sql',
+        'verify_answer',
+        'crew_ask',
+        'crew_memory',
         'check_history',
         'mutation_test',
         'why',
+        'why_moved',
         'receipt',
         'release_notes',
         'timeline',
@@ -62,6 +72,19 @@ async def _exercise(client: Client) -> None:
         'lock_check',
         'sensitivity',
         'erasure',
+        'simulate',
+        'heal_plan',
+        'contract_check',
+        'prove_metric',
+        'audit_proof',
+        'assure_run',
+        'assure_verify',
+        'diligence_pack',
+        'diligence_verify',
+        'pledge_check',
+        'pledge_verify',
+        'attest_build',
+        'attest_verify',
     }
     assert all(t.description and t.input_schema for t in tools.tools)
     # Every tool states all four hints as booleans, as hosts and directories require.
@@ -70,18 +93,44 @@ async def _exercise(client: Client) -> None:
         assert tool.annotations is not None, tool.name
         assert all(type(getattr(tool.annotations, hint)) is bool for hint in hints), tool.name
     annotated = {t.name: t.annotations for t in tools.tools if t.annotations is not None}
-    # search saves its index, gate brings its copy of the graph up to date and receipt records a
-    # receipt; everything else writes nothing.
-    assert {n for n, a in annotated.items() if not a.read_only_hint} == {'search', 'gate', 'receipt'}
-    assert {n for n, a in annotated.items() if not a.idempotent_hint} == {'receipt'}
+    # search saves its index, gate brings its copy of the graph up to date, receipt records a
+    # receipt, crew_ask writes its briefing and crew_memory compares the memory with the graph;
+    # everything else writes nothing.
+    assert {n for n, a in annotated.items() if not a.read_only_hint} == {
+        'search',
+        'gate',
+        'receipt',
+        'prove_metric',
+        'assure_run',
+        'diligence_pack',
+        'simulate',
+        'crew_ask',
+        'crew_memory',
+        'heal_plan',
+    }
+    assert {n for n, a in annotated.items() if not a.idempotent_hint} == {
+        'receipt',
+        'prove_metric',
+        'assure_run',
+        'diligence_pack',
+        'crew_ask',
+    }
     assert not any(a.destructive_hint for a in annotated.values())
-    # These reach the warehouse: running the models' SQL, or reading its query history.
+    # These reach the warehouse: running the models' SQL, reading its query history or the
+    # semantic layers it serves.
     assert {n for n, a in annotated.items() if a.open_world_hint} == {
+        'conform',
         'mutation_test',
         'why',
+        'why_moved',
         'check_history',
+        'verify_answer',
         'definition_effect',
         'laws',
+        'prove_metric',
+        'assure_run',
+        'diligence_pack',
+        'crew_ask',
     }
     exposed = structured(await client.call_tool('sensitivity', {}))
     assert 'customers.first_name' in exposed['unheld']
@@ -102,7 +151,8 @@ async def _exercise(client: Client) -> None:
     assert meaning['results'][0]['matched'] == 'words'
     describe = structured(await client.call_tool('describe', {'ref': 'customers'}))
     assert describe['kind'] == 'model'
-    assert structured(await client.call_tool('conflicts', {}))['conflicts'] == []
+    [conflict] = structured(await client.call_tool('conflicts', {}))['conflicts']
+    assert (conflict['a']['label'], conflict['b']['label']) == ('finance_orders.order_value', 'orders.amount')
     # Acceptance: "define lifetime value" returns the approved definition and its bound column.
     defined = structured(await client.call_tool('define', {'ref': 'lifetime value'}))
     [term] = defined['terms']
@@ -129,6 +179,17 @@ async def _exercise(client: Client) -> None:
     assert len(first['metrics']) == 1 and first['total'] > 1
     every = structured(await client.call_tool('metric', {}))['metrics']
     assert all(m['confidence'] == 'inferred' and 'status' not in m for m in every if m['proposed'])
+    benchmark = structured(await client.call_tool('benchmark_metric', {}))
+    assert benchmark['format_version'] == 1 and benchmark['atlas']['projects'] > 0
+    assert (await client.call_tool('benchmark_metric', {'name': 'nothing at all'})).is_error
+    brief = structured(await client.call_tool('brief', {'question': 'customer lifetime value by name'}))
+    assert brief['terms'][0]['name'] == 'Customer lifetime value'
+    assert {t['name'] for t in brief['tables']} >= {'customers'}
+    hidden = structured(
+        await client.call_tool('brief', {'question': 'order amount', 'hide': ['Order amount']})
+    )
+    assert hidden['hidden'] == ['Order amount'] and 'Order amount' not in [t['name'] for t in hidden['terms']]
+    assert (await client.call_tool('brief', {'question': 'order amount', 'hide': ['no such term']})).is_error
     joined = structured(await client.call_tool('relate', {'start': 'customer', 'end': 'payment'}))
     assert (joined['found'], joined['cardinality']) == (True, 'one-to-many')
     assert joined['join'].startswith('FROM jaffle_shop.main.customers AS customers\nJOIN ')
@@ -159,6 +220,10 @@ async def _exercise(client: Client) -> None:
     assert (checked['passed'], checked['checked'], checked['findings']) == (True, True, [])
     wrong = structured(await client.call_tool('check_sql', {'sql': 'select nope from customers'}))
     assert [f['rule'] for f in wrong['findings']] == ['unknown-column']
+    outside = await client.call_tool('conform', {'paths': ['../elsewhere.sql']})
+    assert outside.is_error and 'outside the project' in str(outside.content)
+    nothing = structured(await client.call_tool('conform', {}))
+    assert nothing['summary']['metrics'] == 0 and nothing['documents'] == []
     path = structured(await client.call_tool('path', {'start': 'raw_orders', 'end': 'orders'}))
     assert path['found'] is True
     answer = structured(
@@ -196,7 +261,12 @@ async def _prompts_and_resources(client: Client) -> None:
     assert {u: r.mime_type for u, r in resources.items()} == {
         'konstruct://report': 'text/markdown',
         'konstruct://ontology': 'application/yaml',
+        'konstruct://brief': 'text/markdown',
         'konstruct://summary': 'application/json',
+        'ui://konstruct/impact': 'text/html;profile=mcp-app',
+        'ui://konstruct/explain': 'text/html;profile=mcp-app',
+        'ui://konstruct/gate': 'text/html;profile=mcp-app',
+        'ui://konstruct/conform': 'text/html;profile=mcp-app',
     }
     report = (await client.read_resource('konstruct://report')).contents[0]
     # Each resource is marked as repository text, as the tools' results are.
@@ -205,9 +275,12 @@ async def _prompts_and_resources(client: Client) -> None:
     assert ontology_text.startswith(f'# untrusted_content: {UNTRUSTED_CONTENT}\n')
     ontology = yaml.safe_load(ontology_text)
     assert [e['name'] for e in ontology['entities']] == ['customer', 'order', 'payment']
+    brief = (await client.read_resource('konstruct://brief')).contents[0].text  # type: ignore[union-attr]
+    assert brief.startswith('## Business definitions\n') and f'\n{UNTRUSTED_CONTENT} ' in brief
+    assert '\n### Order amount\n' in brief
     summary = json.loads((await client.read_resource('konstruct://summary')).contents[0].text)  # type: ignore[union-attr]
     assert summary['untrusted_content'] == UNTRUSTED_CONTENT
-    assert summary['nodes']['model'] == 5 and summary['edges']['derived_from'] > 0
+    assert summary['nodes']['model'] == 6 and summary['edges']['derived_from'] > 0
     assert summary['graph'] == 'konstruct-out/graph.json' and 'root' not in summary
     assert summary['lineage']['covered'] <= summary['lineage']['columns'] and summary['changed_inputs'] == []
 
@@ -218,6 +291,141 @@ def test_in_process(jaffle_built_graph: Path) -> None:
             await _exercise(client)
 
     anyio.run(main)
+
+
+def test_a_host_with_mcp_apps_is_offered_a_view_of_each_drawn_tool(jaffle_built_graph: Path) -> None:
+    """impact, explain, gate and conform point at their views through `_meta.ui.resourceUri`, each
+    view is a `ui://` resource of the Apps MIME type that asks the host to let it reach nothing, and
+    a view is served only for a tool the server has."""
+
+    async def main() -> None:
+        async with Client(build_server(jaffle_built_graph)) as client:
+            tools = (await client.list_tools()).tools
+            bound = {t.name: t.meta['ui']['resourceUri'] for t in tools if t.meta and 'ui' in t.meta}
+            assert bound == {
+                name: f'ui://konstruct/{name}' for name in ('impact', 'explain', 'gate', 'conform')
+            }
+            assert set(bound) <= set(VIEWS)
+            assert all(not t.meta or set(t.meta) == {'ui'} for t in tools)
+            listed = {str(r.uri): r for r in (await client.list_resources()).resources}
+            views = {uri for uri in listed if uri.startswith('ui://')}
+            assert views == set(bound.values())
+            nowhere: dict[str, list[str]] = {
+                'connectDomains': [],
+                'resourceDomains': [],
+                'frameDomains': [],
+                'baseUriDomains': [],
+            }
+            for name, uri in bound.items():
+                assert listed[uri].meta == {
+                    'ui': {'csp': nowhere, 'permissions': {'clipboardWrite': {}}, 'prefersBorder': True}
+                }
+                assert listed[uri].title == f'{name.capitalize()} view' and listed[uri].description
+                [page] = (await client.read_resource(uri)).contents
+                assert page.mime_type == 'text/html;profile=mcp-app'
+                assert page.text == view_html(name)  # type: ignore[union-attr]
+                # The view names itself to the host with Konstruct's version.
+                assert f'content="{__version__}"' in page.text  # type: ignore[union-attr]
+                assert page.meta == {
+                    'ui': {'csp': nowhere, 'permissions': {'clipboardWrite': {}}, 'prefersBorder': True}
+                }
+
+    anyio.run(main)
+
+
+def test_the_drawn_tools_text_results_are_what_they_were(jaffle_built_graph: Path) -> None:
+    """The view is an addition for hosts that draw it: every host still gets the same text, the
+    JSON of the result the Python API gives, and the same structured copy of it."""
+    from konstruct.core.formats import document
+
+    project = Project(jaffle_built_graph)
+    expected = {
+        'impact': ({'ref': 'stg_payments.amount'}, document(project.impact('stg_payments.amount'))),
+        'explain': ({'ref': 'orders.amount'}, document(project.explain('orders.amount'))),
+    }
+
+    async def main() -> None:
+        async with Client(build_server(jaffle_built_graph)) as client:
+            for tool, (args, result) in expected.items():
+                answer = await client.call_tool(tool, args)
+                data = {'untrusted_content': UNTRUSTED_CONTENT, **result}
+                assert structured(answer) == data
+                [text] = answer.content
+                assert text.text == json.dumps(data, indent=2)  # type: ignore[union-attr]
+                assert answer.meta is None or 'ui' not in answer.meta
+
+    anyio.run(main)
+
+
+RESULTS = Path(__file__).resolve().parents[1] / 'viewer' / 'tests' / 'results'
+# The calls whose results the views' tests are given, recorded here: each name is a file in RESULTS.
+RECORDED: dict[str, tuple[str, dict[str, Any]]] = {
+    'impact': ('impact', {'ref': 'stg_payments.amount'}),
+    'impact-relation': ('impact', {'ref': 'stg_orders'}),
+    'impact-error': ('impact', {'ref': 'nope'}),
+    'explain-composed': ('explain', {'ref': 'customers.customer_lifetime_value', 'english': True}),
+    'explain-plain': ('explain', {'ref': 'customers.customer_lifetime_value'}),
+    'gate-passed': ('gate', {'base': 'HEAD'}),
+    'conform': ('conform', {'paths': ['semantic_views']}),
+}
+
+
+def _paths(value: Any, prefix: str = '') -> set[str]:
+    """Every key path in ``value``, a list's items as ``[]``: the shape of a result, not its data."""
+    if isinstance(value, dict):
+        return {p for k, v in value.items() for p in {f'{prefix}.{k}'} | _paths(v, f'{prefix}.{k}')}
+    if isinstance(value, list):
+        return {p for item in value for p in _paths(item, f'{prefix}[]')}
+    return set()
+
+
+def test_the_views_recorded_results_are_what_the_tools_return(
+    jaffle_built_graph: Path, tmp_path: Path
+) -> None:
+    """The views are tested on results recorded from the tools (viewer/tests/results/): each is the
+    shape the tool returns today, so the recording cannot drift from it. KONSTRUCT_UPDATE_GOLDEN=1
+    records them again."""
+    root = tmp_path / 'jaffle_shop'
+    shutil.copytree(jaffle_built_graph, root)
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    # A semantic view over the example's marts, written as dbt_semantic_view writes one, with two
+    # divergences planted (tests/fixtures/conform/README.md).
+    (root / 'semantic_views').mkdir()
+    shutil.copy(
+        Path(__file__).parent / 'fixtures' / 'conform' / 'dbt_semantic_view_jaffle.sql',
+        root / 'semantic_views',
+    )
+    identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
+    for args in (['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'Start']):
+        subprocess.run(['git', '-C', str(root), *identity, *args], check=True, capture_output=True)
+    model = root / 'models' / 'staging' / 'stg_payments.sql'
+
+    async def record() -> dict[str, dict[str, Any]]:
+        async with Client(build_server(root)) as client:
+            calls = {}
+            for name, (tool, args) in RECORDED.items():
+                calls[name] = {'tool': tool, 'arguments': args, 'result': await client.call_tool(tool, args)}
+            # A change that drops a column something downstream reads, so the gate fails.
+            model.write_text(
+                model.read_text().replace('amount / 100 as amount', 'amount / 100 as amount_aud')
+            )
+            calls['gate'] = {
+                'tool': 'gate',
+                'arguments': {'base': 'HEAD'},
+                'result': await client.call_tool('gate', {'base': 'HEAD'}),
+            }
+            return calls
+
+    calls = anyio.run(record)
+    assert not calls['gate']['result'].structured_content['passed']
+    for name, call in calls.items():
+        call['result'] = call['result'].model_dump(mode='json', by_alias=True, exclude_none=True)
+        path = RESULTS / f'{name}.json'
+        if os.environ.get('KONSTRUCT_UPDATE_GOLDEN'):
+            path.write_text(json.dumps(call, indent=2) + '\n', encoding='utf-8')
+        recorded = json.loads(path.read_text(encoding='utf-8'))
+        assert (recorded['tool'], recorded['arguments']) == (call['tool'], call['arguments']), name
+        assert _paths(recorded['result']) == _paths(call['result']), name
 
 
 def test_over_stdio(jaffle_built_graph: Path) -> None:
@@ -251,7 +459,10 @@ def test_marks_repository_text_as_untrusted(jaffle_built_graph: Path) -> None:
         ('entity', {'name': 'customer'}),
         ('metric', {}),
         ('metric', {'name': 'lifetime value'}),
+        ('benchmark_metric', {}),
+        ('brief', {'question': 'customer lifetime value'}),
         ('relate', {'start': 'customer', 'end': 'payment'}),
+        ('joins', {}),
         ('compile_metric', {'metric': 'lifetime value', 'by': ['customer']}),
         ('explain', {'ref': 'customer_ltv.lifetime_value'}),
         ('path', {'start': 'raw_orders', 'end': 'orders'}),
@@ -263,6 +474,8 @@ def test_marks_repository_text_as_untrusted(jaffle_built_graph: Path) -> None:
         ('sensitivity', {}),
         ('sensitivity', {'ref': 'customers.first_name'}),
         ('erasure', {'ref': 'customer', 'levels': 1}),
+        ('simulate', {'intervention': 'raw_payments.amount *= 1.1', 'runs': 1, 'rows': 200}),
+        ('heal_plan', {'change': 'rename raw_payments.amount to amount_cents', 'runs': 1, 'rows': 100}),
     ]
 
     async def main() -> None:
@@ -355,10 +568,15 @@ def test_gate_updates_from_files_alone(tmp_path: Path, monkeypatch: pytest.Monke
         async with Client(build_server(root)) as client:
             result = await client.call_tool('gate', {'base': 'main'})
             assert not result.is_error
+            result = await client.call_tool('gate', {'base': 'main', 'only_new': True})
+            assert not result.is_error
 
     anyio.run(run)
     copy = (root / 'konstruct-out' / '.gate').resolve()
-    assert calls == [{'base': 'main', 'out_dir': copy, 'run_dbt': False, 'warehouses': False}]
+    # Every finding counts unless the agent asks, as `konstruct gate --only-new` does, for those
+    # the change brings.
+    called = {'base': 'main', 'out_dir': copy, 'run_dbt': False, 'warehouses': False}
+    assert calls == [called | {'only_new': False}, called | {'only_new': True}]
     assert (copy / '.gitignore').read_text() == '*\n'
 
 
@@ -464,16 +682,22 @@ def test_resources_say_when_there_is_no_graph_or_report(jaffle_built_graph: Path
 
     async def main() -> None:
         async with Client(build_server(project)) as client:
-            for uri in ('konstruct://report', 'konstruct://ontology', 'konstruct://summary'):
+            for uri in (
+                'konstruct://report',
+                'konstruct://ontology',
+                'konstruct://brief',
+                'konstruct://summary',
+            ):
                 with pytest.raises(MCPError, match='konstruct build') as raised:
                     await client.read_resource(uri)
                 assert UNTRUSTED_CONTENT in str(raised.value)
             shutil.copy(
                 jaffle_built_graph / 'konstruct-out' / 'graph.json', project / 'konstruct-out' / 'graph.json'
             )
-            with pytest.raises(MCPError, match='no report') as raised:
-                await client.read_resource('konstruct://report')
-            assert UNTRUSTED_CONTENT in str(raised.value)
+            for uri, missing in (('konstruct://report', 'no report'), ('konstruct://brief', 'no brief')):
+                with pytest.raises(MCPError, match=missing) as raised:
+                    await client.read_resource(uri)
+                assert UNTRUSTED_CONTENT in str(raised.value)
             assert (await client.read_resource('konstruct://summary')).contents
 
     anyio.run(main)
@@ -485,7 +709,12 @@ def test_resources_and_errors_give_no_absolute_paths(jaffle_built_graph: Path, t
 
     async def main() -> None:
         async with Client(build_server(jaffle_built_graph)) as client:
-            for uri in ('konstruct://report', 'konstruct://ontology', 'konstruct://summary'):
+            for uri in (
+                'konstruct://report',
+                'konstruct://ontology',
+                'konstruct://brief',
+                'konstruct://summary',
+            ):
                 text = (await client.read_resource(uri)).contents[0].text  # type: ignore[union-attr]
                 assert root not in text and home not in text, uri
             report = (await client.read_resource('konstruct://report')).contents[0].text  # type: ignore[union-attr]
@@ -534,7 +763,8 @@ def test_without_prompts_the_server_names_none(jaffle_built_graph: Path) -> None
         server = build_server(jaffle_built_graph, prompts=False)
         async with Client(server) as client:
             assert (await client.list_prompts()).prompts == []
-            assert len((await client.list_resources()).resources) == 3
+            resources = (await client.list_resources()).resources
+            assert len([r for r in resources if str(r.uri).startswith('konstruct://')]) == 4
         assert 'prompts' not in (server.instructions or '')
         assert 'prompts' in (build_server(jaffle_built_graph).instructions or '')
 
@@ -595,3 +825,51 @@ def test_receipt_refuses_text_that_is_not_valid_unicode(tmp_path: Path) -> None:
 
     assert 'the answer is not valid text: it holds U+D800' in anyio.run(call)
     assert project.receipts() == []
+
+
+def test_simulate_runs_a_decision_and_bounds_what_an_agent_may_ask(jaffle_built_graph: Path) -> None:
+    async def main() -> None:
+        async with Client(build_server(jaffle_built_graph)) as client:
+            result = structured(
+                await client.call_tool(
+                    'simulate',
+                    {'intervention': 'raw_payments.amount *= 1.1', 'runs': 2, 'rows': 200},
+                )
+            )
+            assert result['format_version'] == 1 and result['runs'] == 2
+            assert any(m['moved'] for m in result['metrics'])
+            assert result['untrusted_content'] == UNTRUSTED_CONTENT
+            for arguments in (
+                {'intervention': 'raw_payments.amount *= 1.1', 'rows': 10_000_000},
+                {'intervention': 'raw_payments.amount *= 1.1', 'runs': 500},
+                {'intervention': 'drop everything'},
+            ):
+                refused = await client.call_tool('simulate', arguments)
+                assert refused.is_error, arguments
+
+    anyio.run(main)
+
+
+def test_heal_plan_proves_a_rewrite_and_bounds_what_an_agent_may_ask(jaffle_built_graph: Path) -> None:
+    async def main() -> None:
+        async with Client(build_server(jaffle_built_graph)) as client:
+            result = structured(
+                await client.call_tool(
+                    'heal_plan',
+                    {'change': 'rename raw_payments.amount to amount_cents', 'runs': 2, 'rows': 100},
+                )
+            )
+            assert result['format_version'] == 1 and result['runs'] == 2
+            assert result['totals']['healed'] >= 1 and result['diff']
+            assert result['untrusted_content'] == UNTRUSTED_CONTENT
+            for arguments in (
+                {'change': 'rename raw_payments.amount to x', 'rows': 10_000_000},
+                {'change': 'rename raw_payments.amount to x', 'runs': 500},
+                {'change': 'drop everything'},
+                {'change': 'rename raw_payments.amount to "x; DROP TABLE y; --"'},
+                {'change': 'rename raw_payments.amount to x', 'seed': -1},
+            ):
+                refused = await client.call_tool('heal_plan', arguments)
+                assert refused.is_error, arguments
+
+    anyio.run(main)

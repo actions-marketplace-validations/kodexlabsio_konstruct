@@ -8,7 +8,7 @@ Each file holds one kind of interface as a flat map from an entry to what it is:
 - ``json.json``: the shape of each ``--json`` document and of ``graph.json`` (every field's path
   and types, inferred from the example and small projects made to fill every list), and each
   document's ``format_version``;
-- ``mcp.json``: the MCP tools and their input schemas;
+- ``mcp.json``: the MCP tools and their input schemas, the resources, and the view each tool is drawn in;
 - ``python.json``: the names ``konstruct`` exports, their methods, signatures (with each
   parameter's position) and fields;
 - ``config.json``: the ``konstruct.toml`` keys Konstruct reads;
@@ -51,12 +51,14 @@ from mcp import Client
 
 import konstruct
 from konstruct import Project, _core
+from konstruct.engine.trust import trusting
 from konstruct.interfaces import cli
 from konstruct.interfaces.cli import main, parser
 from konstruct.interfaces.mcp_server import build_server
 
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOTS = ROOT / 'tests' / 'golden' / 'interfaces'
+CONFORM_FIXTURES = ROOT / 'tests' / 'fixtures' / 'conform'
 UPDATE = bool(os.environ.get('KONSTRUCT_UPDATE_GOLDEN'))
 
 
@@ -379,6 +381,7 @@ def _every_input(root: Path) -> None:
         'from pyspark.sql import SparkSession\n\nspark = SparkSession.builder.getOrCreate()\n'
         "spark.sql('create table shop.copied as select amount from shop.orders')\n"
     )
+    (root / 'glossary.csv').write_text('name,description\nBacklog,Orders waiting to ship.\n')
     (root / 'terms.ttl').write_text(
         '@prefix skos: <http://www.w3.org/2004/02/skos/core#> .\n'
         '<urn:revenue> a skos:Concept ; skos:prefLabel "Revenue" .\n'
@@ -467,8 +470,15 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Path:
         'name': 'orders',
         'original_file_path': 'models/semantic.yml',
         'depends_on': {'nodes': ['model.shop.orders']},
+        'entities': [{'name': 'order', 'type': 'primary', 'expr': 'order_id'}],
         'measures': [
-            {'name': 'order_total', 'agg': 'sum', 'expr': 'amount', 'non_additive_dimension': {'name': 'day'}}
+            {
+                'name': 'order_total',
+                'agg': 'sum',
+                'expr': 'amount',
+                'non_additive_dimension': {'name': 'day'},
+            },
+            {'name': 'order_count', 'agg': 'count', 'expr': 'order_id'},
         ],
     }
     revenue = {
@@ -515,6 +525,56 @@ def emptied(tmp_path_factory: pytest.TempPathFactory) -> Path:
         'join main.customers c on o.customer_id = c.customer_id'
     )
     Project(root).build()
+    return root
+
+
+@pytest.fixture(scope='module')
+def keyed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A DuckDB warehouse that declares a foreign key and has a text column of few values (some
+    null, in more rows than are read), read into the graph with the category values profiled."""
+    import duckdb
+
+    root = tmp_path_factory.mktemp('interfaces') / 'keyed'
+    root.mkdir()
+    con = duckdb.connect(str(root / 'shop.duckdb'))
+    con.execute('create table main.regions (id integer unique, name varchar)')
+    con.execute(
+        'create table main.sites (id integer, region_id integer, '
+        'foreign key (region_id) references main.regions(id))'
+    )
+    con.execute('create table main.tickets (id integer primary key, status varchar)')
+    con.execute(
+        "insert into main.tickets values (1, 'open'), (2, 'open'), (3, 'open'), (4, 'closed'), "
+        "(5, null), (6, null), (7, 'closed'), (8, 'open'), (9, 'open'), (10, 'closed')"
+    )
+    con.close()
+    (root / 'report.sql').write_text(
+        'create table main.report as select s.id, t.status from main.sites s, main.tickets t'
+    )
+    (root / 'definitions.yml').write_text(
+        'terms:\n'
+        '  - name: Ticket status\n    definition: Where a ticket is.\n    columns: [tickets.status]\n'
+        '  - name: Reported status\n    definition: The status a report shows.\n    columns: [report.status]\n'
+    )
+    (root / 'konstruct.toml').write_text('[categories]\ncolumns = ["tickets.status"]\nmax_rows = 8\n')
+    with trusting(True):
+        Project(root).build()
+    return root
+
+
+@pytest.fixture(scope='module')
+def headed(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A dbt project of two seeds, one that sets ``quote_columns`` and one that leaves it to the
+    adapter: the columns the build lists for them come from their headers, which give no type."""
+    root = tmp_path_factory.mktemp('interfaces') / 'headed'
+    (root / 'seeds').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text(
+        "name: headed\nversion: '1'\nprofile: headed\nseed-paths: ['seeds']\n"
+        'seeds:\n  headed:\n    quoted_seed:\n      +quote_columns: true\n'
+    )
+    (root / 'seeds' / 'quoted_seed.csv').write_text('id,Label\n1,a\n')
+    (root / 'seeds' / 'plain_seed.csv').write_text('id,label\n1,a\n')
+    Project(root).build(warehouses=False, run_dbt=False)
     return root
 
 
@@ -644,6 +704,10 @@ def test_exit_statuses(
 ) -> None:
     nothing = tmp_path / 'nothing'
     nothing.mkdir()
+    broken_layer = tmp_path / 'broken.sql'
+    broken_layer.write_text(
+        'CREATE SEMANTIC VIEW v TABLES (o AS jaffle_shop.main.orders) METRICS (o.x AS SUM(o.nope));'
+    )
     newer = tmp_path / 'newer'
     (newer / 'konstruct-out').mkdir(parents=True)
     graph = json.loads((small / 'konstruct-out' / 'graph.json').read_text())
@@ -675,6 +739,11 @@ def test_exit_statuses(
             patch.setattr(cli, 'cmd_list', lambda args, console: (_ for _ in ()).throw(KeyboardInterrupt))
             return status('-C', str(small), 'list')
 
+    jaffle = tmp_path / 'jaffle_conflicts'
+    shutil.copytree(jaffle_built_graph, jaffle)
+    quiet = tmp_path / 'quiet'  # one measure, so nothing to conflict with
+    quiet.mkdir()
+    (quiet / 'orders.sql').write_text('create table shop.orders as select 1 as amount')
     outcomes = {
         'build': status('build', str(small), '--no-warehouse'),
         'build --strict with warnings': status('build', str(small), '--no-warehouse', '--strict'),
@@ -686,6 +755,8 @@ def test_exit_statuses(
         'path finds no connection': status('-C', str(small), 'path', 'orders', 'refunds'),
         'entity matches nothing': status('-C', str(small), 'entity', 'no such entity'),
         'relate finds no connection': status('-C', str(apart), 'relate', 'store', 'region'),
+        'joins reads the warehouse': status('-C', str(apart), 'joins'),
+        'joins finds no data': status('-C', str(small), 'joins'),
         'compile-metric compiles': status(
             '-C', str(jaffle_built_graph), 'compile-metric', 'lifetime value', '--by', 'customer'
         ),
@@ -705,8 +776,19 @@ def test_exit_statuses(
             '-C', str(revenue), 'conflicts', '--no-write', '--fail-on-conflict'
         ),
         'conflicts --fail-on-conflict finds none': status(
-            '-C', str(jaffle_built_graph), 'conflicts', '--no-write', '--fail-on-conflict'
+            '-C', str(quiet), 'conflicts', '--no-write', '--fail-on-conflict'
         ),
+        'conflicts --fail-on-measure-conflict finds some': status(
+            '-C', str(jaffle), 'conflicts', '--no-write', '--fail-on-measure-conflict'
+        ),
+        'conflicts --fail-on-measure-conflict finds none': status(
+            '-C', str(quiet), 'conflicts', '--no-write', '--fail-on-measure-conflict'
+        ),
+        'verify --conflicts with a pair that disagrees': status('-C', str(jaffle), 'verify', '--conflicts'),
+        'verify --conflicts --strict with a pair that disagrees': status(
+            '-C', str(jaffle), 'verify', '--conflicts', '--strict'
+        ),
+        'verify --conflicts with --laws': status('-C', str(jaffle), 'verify', '--conflicts', '--laws'),
         'ontology with a broken rule': status('-C', str(misbound), 'ontology'),
         'ontology --strict with a broken rule': status('-C', str(misbound), 'ontology', '--strict'),
         'verify finds no warehouse': status('-C', str(small), 'verify', '--no-build'),
@@ -719,6 +801,9 @@ def test_exit_statuses(
         ),
         'gate fails': status('-C', str(changed_jaffle), 'gate', '--base', 'HEAD', '--no-update'),
         'gate passes': status('-C', str(small), 'gate', '--base', 'HEAD', '--no-update'),
+        'gate --measure-conflicts-only passes': status(
+            '-C', str(small), 'gate', '--base', 'HEAD', '--no-update', '--measure-conflicts-only'
+        ),
         'check-sql passes': status('-C', str(checked), 'check-sql', str(checked / 'passes.sql')),
         'check-sql breaks an approved definition': status(
             '-C', str(checked), 'check-sql', str(checked / 'breaks.sql')
@@ -739,6 +824,11 @@ def test_exit_statuses(
         'check-sql --history --strict with a shadow metric of an approved term': recorded(
             'check-sql', '--history', '--strict'
         ),
+        'conform with warnings only': status(
+            '-C', str(jaffle_built_graph), 'conform', str(CONFORM_FIXTURES / 'dbt_semantic_view_jaffle.sql')
+        ),
+        'conform with an error': status('-C', str(jaffle_built_graph), 'conform', str(broken_layer)),
+        'conform with nothing to read': status('-C', str(jaffle_built_graph), 'conform'),
         **_receipt_statuses(tmp_path, status),
         **_law_statuses(tmp_path, status),
         **_lock_statuses(tmp_path, status),
@@ -877,6 +967,10 @@ QUESTIONS: dict[str, list[list[str]]] = {
         ['query', 'what breaks if I change customer_lifetime_value'],
         ['query', 'where does customer_id come from'],
     ],
+    'brief': [
+        ['brief', 'what is customer lifetime value by customer'],
+        ['brief', 'customer lifetime value', '--hide', 'customer lifetime value'],
+    ],
     'define': [
         ['define', 'lifetime', 'value'],
         ['define', 'customers.customer_lifetime_value'],
@@ -886,6 +980,7 @@ QUESTIONS: dict[str, list[list[str]]] = {
     'entity': [['entity', 'customer'], ['entity', 'order']],
     'metric': [['metric'], ['metric', 'lifetime', 'value']],
     'relate': [['relate', 'customer', 'payment'], ['relate', 'payment', 'customer']],
+    'joins': [['joins'], ['joins', '--min-confidence', 'low', '--status', 'new']],
     'compile-metric': [
         ['compile-metric', 'lifetime', 'value', '--by', 'customer'],
         ['compile-metric', 'lifetime', 'value', '--by', 'order.status'],
@@ -920,9 +1015,16 @@ QUESTIONS: dict[str, list[list[str]]] = {
 # Lists none of the projects fills, each with why; every other list must show its items' shape.
 _DOWNSTREAM = 'only a downstream walk (impact) reaches tests, exposures and relations that join or filter'
 _UPSTREAM = "only a trace lists the columns that filter or join the traced column's relation"
+_GLOSSARY = 'only a glossary term has them: what it uses, and what it is built from (tests/test_glossary.py)'
+
 EMPTY: dict[str, str] = {
+    'json joins .contradicted': 'only a declared relationship the data does not hold fills it (tests/test_joins.py)',
     'json explain .english.verbatim': 'the grammar words every formula in the example; the parts it '
     'quotes are listed as strings (tests/test_english.py)',
+    'json define .terms[].uses': _GLOSSARY,
+    'json define .terms[].built_from': _GLOSSARY,
+    'json query .definitions[].uses': _GLOSSARY,
+    'json query .definitions[].built_from': _GLOSSARY,
     'json trace .tests': _DOWNSTREAM,
     'json trace .exposures': _DOWNSTREAM,
     'json trace .joins_and_filters': _DOWNSTREAM,
@@ -943,11 +1045,25 @@ EMPTY: dict[str, str] = {
     'json status .plugins': 'only an installed plugin distribution fills it',
     'json status .missing_plugins': 'only a [plugins] enabled name that is not installed fills it',
     'json status .trust.variables': "the projects' konstruct.toml and profiles.yml read no environment variable",
+    'json status .trust.macro_paths': 'no dbt project names a macro path above the folder built',
     'json status .ingestion_files': 'the projects have no loader configuration files',
     'json status .repositories[].inputs.ingestion_files': 'the projects have no loader configuration files',
+    'json status .adf_files': 'the projects have no Data Factory resource files',
+    'json status .repositories[].inputs.adf_files': 'the projects have no Data Factory resource files',
+    'json status .ssis_files': 'the projects have no SSIS files',
+    'json status .repositories[].inputs.ssis_files': 'the projects have no SSIS files',
     'json sensitivity .unmasked': 'only a warehouse that reads masking policies (Snowflake, Databricks, BigQuery) fills it',
+    'json define .terms[].lacking': 'the example semantic layer reads only columns its models have; each '
+    'is a column name (tests/test_metricflow.py)',
+    'json query .definitions[].lacking': 'the same field as define .terms[].lacking',
+    'json graph.json .meta.dialect_inferred': "each project's manifest names its dialect, so no build reads "
+    "the repository's files for one; each is an object (tests/test_dialect.py)",
     'json graph.json .meta.watched_siblings[].exclude': "the projects' konstruct.toml sets no exclude patterns; "
     'each is a string (tests/test_build.py)',
+    'json graph.json .meta.categories.notes': 'only a read that fails fills it (tests/test_categories.py)',
+    'json graph.json .meta.categories.not_profiled': 'only a build that spends its time limit fills it '
+    '(tests/test_categories.py)',
+    'json build .next.subjects': 'the command to run next opens graph.html, which is no column, relation or term',
 }
 # Fields the projects only ever fill with null, each with why; every other field must show the
 # type it holds, or a change to that type would pass.
@@ -961,6 +1077,17 @@ EMPTY.update(
 )
 EMPTY.update(
     {
+        'json review .changes[].rows_moved': 'only a filter moved to another model fills it (tests/test_review.py)',
+        'json review .unread': 'the projects have their dbt manifests; tests/test_review.py reviews one without',
+        'json review .unreadable': 'every changed model reads; tests/test_review.py reviews one that does not',
+        'json review .unchecked': 'no proposal is dropped while its column remains and no number is computed past a '
+        'changed model that could not be read; tests/test_review.py has both',
+        'json gate .existing': 'only --only-new fills it, with a conflict the base has too (tests/test_gate.py)',
+        'json gate .name_only': 'only --name-only-listed fills it, with a pair that shares only a name (tests/test_gate.py)',
+    }
+)
+EMPTY.update(
+    {
         'json timeline .entries[].changes[].before.synonyms': 'synonyms are added, as .after.synonyms shows',
         'json timeline .entries[].changes[].effect.key': _EFFECT,
         'json timeline .notes': 'the projects build at every commit with nothing to note (tests/test_timeline.py)',
@@ -969,6 +1096,9 @@ EMPTY.update(
 UNFILLED: dict[str, str] = {
     'json release-notes .changes[].effect': 'release-notes runs no SQL; verify --effect fills it',
     'json release-notes .warehouse': 'release-notes runs no SQL; verify --effect fills it',
+    'json graph.json .nodes[].attrs.listing[].quoted': "only a dbt manifest that sets a seed's quote_columns "
+    'fills it; a project read without one leaves it to the adapter (tests/test_heal.py)',
+    'json gate .base_unread': 'only --only-new with a base it cannot build fills it (tests/test_gate.py)',
     **{
         f'json timeline .entries[].changes[].{side}.{fact}': (
             "only verify's checks of keys and relationships fill it"
@@ -986,8 +1116,27 @@ UNFILLED: dict[str, str] = {
         f'json timeline .entries[].changes[].effect.{path}': _EFFECT
         for path in ('columns[].changed', 'columns[].matched', 'gained', 'lost', 'skipped')
     },
+    **{
+        f'json review .changes[].effect.{path}': _EFFECT
+        for path in ('columns[].only_after', 'columns[].only_before', 'example', 'only_after', 'only_before')
+    },
+    'json review .changes[].renamed_from': (
+        "no metric is renamed between these projects' commits; the timeline's .renamed_from is the same name"
+    ),
     'json lock --check .consumer': (
         "only the gate checks a consumer's lockfile from its producer; `lock --check` checks the project's own"
+    ),
+    **{
+        f'json conflicts .conflicts[].{side}.metric': (
+            "only a pair with a metric of dbt's semantic layer fills it (tests/test_metricflow.py)"
+        )
+        for side in ('a', 'b')
+    },
+    'json verify --conflicts .pairs[].term': (
+        "only a pair with a metric of dbt's semantic layer fills it (tests/test_metricflow.py)"
+    ),
+    'json verify --conflicts .pairs[].unkeyed': (
+        "only a metric's grain with a NULL or repeated value fills it (tests/test_metricflow.py)"
     ),
     'json sensitivity .columns[].masking_policy': (
         'only a warehouse that reads masking policies (Snowflake, Databricks, BigQuery) fills it'
@@ -1043,6 +1192,8 @@ def test_json_documents(
     checked: Path,
     measured: Path,
     emptied: Path,
+    keyed: Path,
+    headed: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1058,6 +1209,7 @@ def test_json_documents(
     for name, invocations in QUESTIONS.items():
         for args in invocations:
             add(name, '-C', str(jaffle_built_graph), *args, '--json')
+    add('brief', '-C', str(keyed), 'brief', 'reported status by site', '--json')
     add('conflicts', '-C', str(revenue), 'conflicts', '--no-write', '--json')
     add('ontology', '-C', str(misbound), 'ontology', '--json')
     add('sensitivity', '-C', str(sensitive), 'sensitivity', '--json')
@@ -1069,6 +1221,14 @@ def test_json_documents(
     graph = json.loads((small / 'konstruct-out' / 'graph.json').read_text())
     (newer / 'konstruct-out' / 'graph.json').write_text(json.dumps({**graph, 'format_version': 99}))
     add('status', '-C', str(newer), 'status', '--json')
+    # A directory with nothing to build but the graph of a repository built from GitHub.
+    fetched = tmp_path / 'fetched' / 'konstruct-out' / 'acme-shop'
+    fetched.mkdir(parents=True)
+    repository = {'url': 'https://github.com/acme/shop', 'name': 'acme/shop', 'ref': None, 'commit': 'c0'}
+    (fetched / 'graph.json').write_text(
+        json.dumps({**graph, 'meta': {**graph['meta'], 'repository': repository}})
+    )
+    add('status', '-C', str(fetched.parent.parent), 'status', '--json')
     for args in (['define', 'revenue'], ['define', 'gross', 'revenue'], ['query', 'what is revenue']):
         add(args[0], '-C', str(revenue), *args, '--json')
     copy = tmp_path / 'jaffle_shop'
@@ -1081,7 +1241,31 @@ def test_json_documents(
     add('ontology', '-C', str(copy), 'ontology', '--json')
     add('entity', '-C', str(copy), 'entity', 'customer', '--json')
     add('relate', '-C', str(copy), 'relate', 'customer', 'payment', '--json')
+    add('joins', '-C', str(copy), 'joins', '--min-confidence', 'low', '--json')
+    # A seed file with no header cannot be read, and is named in the notes.
+    lost = tmp_path / 'lost_seed'
+    (lost / 'seeds').mkdir(parents=True)
+    (lost / 'seeds' / 'a.csv').write_text('id\n' + ''.join(f'{i}\n' for i in range(1, 30)))
+    (lost / 'seeds' / 'b.csv').write_text('id\n1\n2\n')
+    (lost / 'dbt_project.yml').write_text("name: p\nversion: '1'\nprofile: p\nseed-paths: ['seeds']\n")
+    assert main(['build', str(lost), '-q', '--no-warehouse', '--no-dbt']) == 0
+    (lost / 'seeds' / 'b.csv').write_text('')
+    add('joins', '-C', str(lost), 'joins', '--json')
     add('verify', '-C', str(copy), 'verify', '-m', 'orders', '--json')  # a run limited to one model
+    add('verify --conflicts', '-C', str(copy), 'verify', '--conflicts', '--json')
+    from tests.test_conflict_data import SALES
+    from tests.test_conflict_data import make_shop as make_revenue_shop
+
+    gross = (
+        'create table main.gross as select id as order_id, amount / 100.0 * 1.1 as revenue from raw.orders'
+    )
+    shop = make_revenue_shop(tmp_path / 'revenue_shop', {'sales.sql': SALES, 'gross.sql': gross}).root
+    add('verify --conflicts', '-C', str(shop), 'verify', '--conflicts', '--json')  # values on both sides
+    import duckdb
+
+    duckdb.connect(str(tmp_path / 'empty.duckdb')).close()
+    empty = ['--warehouse', str(tmp_path / 'empty.duckdb')]
+    add('verify --conflicts', '-C', str(shop), 'verify', '--conflicts', *empty, '--json')  # a pair not run
     add('verify', '-C', str(unexplained), 'verify', '--json')
     from tests.test_verify import make_project
 
@@ -1109,7 +1293,7 @@ def test_json_documents(
         '--json',
     )
     add('compile-metric', '-C', str(filtered), 'compile-metric', 'net revenue', '--by', 'region', '--json')
-    for root in (copy, small, revenue, unexplained, landed, measured):
+    for root in (copy, small, revenue, unexplained, landed, measured, keyed, headed):
         documents.setdefault('graph.json', []).append(
             json.loads((root / 'konstruct-out' / 'graph.json').read_text())
         )
@@ -1129,6 +1313,11 @@ def test_json_documents(
 
     commit_to(shop, 'Count void orders again', 'Ada', '2026-06-01T10:00:00+00:00')
     (shop / 'ltv.sql').unlink()
+    # A term with no owner, so an approval's owner is null as well as a name.
+    with (shop / 'definitions.yml').open('a') as terms:
+        terms.write(
+            '  - {name: Customer total, definition: Paid in all., status: draft, columns: [main.ltv.total]}\n'
+        )
     (shop / 'lifetime.sql').write_text(
         'create table main.ltv as select customer_id, sum(amount) * 2 as total from raw.orders group by customer_id'
     )
@@ -1144,6 +1333,11 @@ def test_json_documents(
     add('verify', *released, 'verify', '--effect', '--json')
     # verify --effect --timeline prints the timeline's document, with each change's effect.
     add('timeline', *released, 'verify', '--effect', '--timeline', '--json')
+    # verify --effect --base prints the review's document, with each change's effect.
+    add('review', *released, 'review', '--base', 'v1', '--json')
+    add('review', *released, 'verify', '--effect', '--base', 'v1', '--json')
+    add('review', *git, 'review', '--base', 'HEAD~7', '--json')
+    add('review', *git, 'verify', '--effect', '--base', 'HEAD~7', '--seeds', '--json')
     from tests.test_timeline import _definitions, _files
     from tests.test_timeline import make_shop as make_timeline_shop
 
@@ -1182,6 +1376,23 @@ def test_json_documents(
     add('gate', '-C', str(small), 'gate', '--base', 'HEAD', '--format', 'json')
     for name in CHECKED_QUERIES:
         add('check-sql', '-C', str(checked), 'check-sql', str(checked / f'{name}.sql'), '--json')
+    doubled = tmp_path / 'doubled.sql'  # the same metric computed another way, read after the first
+    doubled.write_text(
+        'CREATE SEMANTIC VIEW w TABLES (orders AS jaffle_shop.main.orders) '
+        'METRICS (orders.order_amount AS SUM(orders.amount) * 2);'
+    )
+    unread = tmp_path / 'unread.yaml'
+    unread.write_text('just: text\n')
+    add(
+        'conform',
+        '-C',
+        str(copy),
+        'conform',
+        str(CONFORM_FIXTURES / 'dbt_semantic_view_jaffle.sql'),
+        str(doubled),
+        str(unread),
+        '--json',
+    )
     _recorded_history(monkeypatch)
     add('check-sql --history', '-C', str(checked), 'check-sql', '--history', '--json')
     _receipted(tmp_path / 'receipts', add)
@@ -1303,21 +1514,43 @@ def test_the_documented_format_versions_are_the_ones_written() -> None:
         names, version = (cell.strip() for cell in row.strip('|').split('|'))
         for name in names.replace(' and ', ', ').split(', '):
             documented[name.strip('`').removesuffix(' --json')] = int(version)
-    files = {'conflicts.json': 'conflicts', 'verify.json': 'verify', 'laws.json': 'verify --laws'}
+    files = {
+        'conflicts.json': 'conflicts',
+        'conform.json': 'conform',
+        'verify.json': 'verify',
+        'laws.json': 'verify --laws',
+        'conflict_data.json': 'verify --conflicts',
+    }
     assert {files.get(k, k): v for k, v in documented.items()} == written
 
 
 # MCP
 
 
-def test_mcp_tools(jaffle_built_graph: Path) -> None:
-    async def tools() -> list[Any]:
-        async with Client(build_server(jaffle_built_graph)) as client:
-            return list((await client.list_tools()).tools)
+def _leaves(prefix: str, value: Any) -> dict[str, str]:
+    """Each key of a nested mapping at its dotted path, with its value as JSON."""
+    if isinstance(value, dict) and value:
+        return {k: v for key, item in value.items() for k, v in _leaves(f'{prefix}.{key}', item).items()}
+    return {prefix: json.dumps(value, sort_keys=True)}
 
+
+def test_mcp_tools(jaffle_built_graph: Path) -> None:
+    async def tools() -> tuple[list[Any], list[Any]]:
+        async with Client(build_server(jaffle_built_graph)) as client:
+            return list((await client.list_tools()).tools), list((await client.list_resources()).resources)
+
+    listed, resources = anyio.run(tools)
     entries: dict[str, str] = {}
-    for tool in anyio.run(tools):
+    # The resources, the MCP Apps views among them, and the view each tool is drawn in.
+    for resource in resources:
+        entries[f'mcp resource {resource.uri}'] = str(resource.mime_type)
+        if resource.meta and 'ui' in resource.meta:
+            # One entry per key, so a key the views ask for later is an addition.
+            entries.update(_leaves(f'mcp resource {resource.uri} _meta.ui', resource.meta['ui']))
+    for tool in listed:
         entries[f'mcp {tool.name}'] = 'tool'
+        if tool.meta and 'ui' in tool.meta:
+            entries[f'mcp {tool.name} _meta.ui.resourceUri'] = tool.meta['ui']['resourceUri']
         schema = tool.input_schema
         required = set(schema.get('required', []))
         for name, spec in schema.get('properties', {}).items():

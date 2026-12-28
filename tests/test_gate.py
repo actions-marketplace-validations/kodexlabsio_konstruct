@@ -240,10 +240,11 @@ def test_the_build_options_reach_the_update(repo: Path, monkeypatch: pytest.Monk
         return real(self, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(Project, 'build', build)
-    assert main(['gate', '-C', str(repo), '--base', 'HEAD', '--no-dbt', '--no-warehouse', '-q']) == 0
+    gate = ['gate', '-C', str(repo), '--base', 'HEAD', '--no-dbt', '--no-warehouse', '-q', '--vars', 'a: 1']
+    assert main(gate) == 0
     # The update builds with the project's configuration, widened by the plugins the base enables.
     assert [{k: v for k, v in c.items() if k != 'config'} for c in calls] == [
-        {'update': True, 'run_dbt': False, 'warehouses': False}
+        {'update': True, 'run_dbt': False, 'warehouses': False, 'vars': {'a': 1}}
     ]
     calls.clear()
     assert main(['gate', '-C', str(repo), '--base', 'HEAD', '--no-update', '-q']) == 0
@@ -292,3 +293,149 @@ def test_a_removed_column_is_not_taken_for_one_of_the_same_name(repo: Path) -> N
     )
     # The approved term names main.ltv.revenue, which is still there.
     assert Project(repo).gate(base='HEAD').passed
+
+
+def test_only_new_does_not_count_a_conflict_the_base_has_too(repo: Path) -> None:
+    """With ``only_new``, as the GitHub Action runs it, a conflicting definition the base has as
+    well does not stop the change, even where the change renames a model of it; one the change
+    brings still does, and without ``only_new`` the gate fails on both."""
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    second = 'create table b.ltv as select customer_id, sum(amount) as revenue from raw.orders group by customer_id'
+    (repo / 'sql' / 'b.sql').write_text(second)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'a second ltv')
+    Project(repo).build()
+    (repo / 'sql' / 'b.sql').unlink()
+    (repo / 'sql' / 'c.sql').write_text(second.replace('b.ltv', 'c.ltv'))
+    every = Project(repo).gate(base='HEAD')
+    assert [f.rule for f in every.findings] == ['conflicting-definition'], every.findings
+    new = Project(repo).gate(base='HEAD', only_new=True)
+    assert new.passed and [f.rule for f in new.existing] == ['conflicting-definition'], new.findings
+    assert 'the base has as well is not counted' in new.markdown()
+    (repo / 'sql' / 'c.sql').write_text(
+        second.replace('b.ltv', 'c.ltv').replace('sum(amount)', 'sum(amount) * 2')
+    )
+    assert not Project(repo).gate(base='HEAD', only_new=True).passed
+
+
+def test_only_new_stops_building_the_base_at_its_deadline(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A base that takes longer to build than ``base_by`` allows is stopped, as Ctrl-C would stop
+    it: every conflicting definition counts, and the result says why."""
+    import time
+
+    from konstruct.analysis import sensitivity
+    from konstruct.analysis.gate import Gate, gate
+
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    second = 'create table b.ltv as select customer_id, sum(amount) as revenue from raw.orders group by customer_id'
+    (repo / 'sql' / 'b.sql').write_text(second)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'a second ltv')
+    project = Project(repo)
+    project.build()
+    (repo / 'sql' / 'b.sql').unlink()
+    (repo / 'sql' / 'c.sql').write_text(second.replace('b.ltv', 'c.ltv'))
+    project.build(update=True)
+
+    def slow(*args: object, **kwargs: object) -> None:
+        time.sleep(30)
+
+    monkeypatch.setattr(sensitivity, 'base_graph', slow)
+    started = time.monotonic()
+    result = gate(project.graph, project.diff(base='HEAD'), root=repo, only_new=True, base_by=started + 0.5)
+    assert time.monotonic() - started < 10
+    assert [f.rule for f in result.findings] == ['conflicting-definition'] and not result.existing
+    assert result.base_unread == 'the base was not built in the time the gate had'
+    assert 'Every conflicting definition is counted: the base was not built' in result.markdown()
+    assert 'Every conflicting definition is counted' in str(result)
+    # The JSON says why as well, for --format json, --json-file and the MCP tool, and reads back.
+    assert result.to_dict()['base_unread'] == 'the base was not built in the time the gate had'
+    assert Gate.from_dict(result.to_dict()).base_unread == result.base_unread
+
+
+def test_only_new_counts_a_new_copy_of_a_conflicting_column(repo: Path) -> None:
+    """A conflict is the base's when it is between the same two columns (a model the change
+    renames keeps its columns): a new column that copies one side of a conflict the base has makes
+    a conflict of its own with the other side, which the change brings."""
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    second = 'create table b.ltv as select customer_id, sum(amount) as revenue from raw.orders group by customer_id'
+    (repo / 'sql' / 'b.sql').write_text(second)
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'a second ltv')
+    Project(repo).build()
+    (repo / 'sql' / 'c.sql').write_text(second.replace('b.ltv', 'c.ltv'))
+    new = Project(repo).gate(base='HEAD', only_new=True)
+    assert not new.passed and [f.rule for f in new.findings] == ['conflicting-definition'], new.existing
+    assert 'c.ltv' in new.findings[0].message
+
+
+def test_a_sum_written_as_text_conflicts_with_a_sum_of_its_name(repo: Path) -> None:
+    """Two columns of one name are two definitions of it whatever each holds: a revenue cast to
+    text, of every order, fails the gate against the revenue of the orders not void."""
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    (repo / 'sql' / 'text.sql').write_text(
+        'create table main.listed as select customer_id, cast(sum(amount) as varchar) as revenue '
+        'from raw.orders group by customer_id'
+    )
+    result = Project(repo).gate(base='HEAD')
+    assert not result.passed
+    [finding] = [f for f in result.findings if f.rule == 'conflicting-definition']
+    assert finding.message.startswith('listed.revenue computes ') and 'ltv.revenue' in finding.message
+
+
+@pytest.mark.parametrize('column', ['amount', 'amount_paid'])
+def test_name_only_listed_counts_two_sums_of_the_same_name_from_other_tables(repo: Path, column: str) -> None:
+    """Two sums that share a name read no source column in common, but are the likeliest pair
+    of two definitions of one amount: ``name_only_listed`` keeps counting them."""
+    con = duckdb.connect(str(repo / 'shop.duckdb'))
+    con.execute(f'create table raw.payments (id int, customer_id int, {column} int)')
+    con.close()
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    (repo / 'sql' / 'paid.sql').write_text(
+        f'create table main.paid as select customer_id, sum({column}) as revenue from raw.payments group by customer_id'
+    )
+    listed = Project(repo).gate(base='HEAD', name_only_listed=True)
+    assert not listed.passed and listed.name_only == [], listed.name_only
+    assert any('paid.revenue' in f.message for f in listed.findings), listed.findings
+
+
+def test_name_only_listed_does_not_count_a_pair_that_shares_only_a_name(repo: Path) -> None:
+    """With ``name_only_listed``, as the GitHub Action runs it, a new column that shares only a
+    name with an existing one is listed under ``name_only`` and does not stop the change; without
+    it the gate fails on the pair, as it always has."""
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    (repo / 'sql' / 'status.sql').write_text(
+        'create table main.statuses as select status, count(distinct customer_id) as revenue '
+        'from raw.orders group by status'
+    )
+    every = Project(repo).gate(base='HEAD')
+    named = [f for f in every.findings if 'share only a name' in f.message]
+    assert named and not every.passed, every.findings
+    listed = Project(repo).gate(base='HEAD', name_only_listed=True)
+    assert [f.message for f in listed.name_only] == [f.message for f in named]
+    assert not any('share only a name' in f.message for f in listed.findings)
+    assert listed.to_dict()['name_only'] and 'share only a name' in listed.markdown()
+
+
+def test_a_pair_both_of_whose_columns_change_is_one_finding_and_a_passed_gate_counts_them(repo: Path) -> None:
+    """A conflicting pair whose two columns the change both alters is listed once, not once from
+    each side; a gate that passes says how many pairs share only a name rather than list them."""
+    import re
+
+    (repo / 'definitions.yml').write_text(DEFINITIONS.replace('status: approved', 'status: draft'))
+    for name, counted in (('statuses', 'customer_id'), ('kinds', 'id')):
+        (repo / 'sql' / f'{name}.sql').write_text(
+            f'create table main.{name} as select status, count(distinct {counted}) as revenue '
+            'from raw.orders group by status'
+        )
+    listed = Project(repo).gate(base='HEAD', name_only_listed=True)
+    pairs = [re.match(r'(\S+) computes .* differently from (\S+) ', f.message) for f in listed.name_only]
+    sides = [(m[1], m[2]) for m in pairs if m]
+    assert len(sides) == len(listed.name_only) and len({frozenset(s) for s in sides}) == len(sides), sides
+    assert any({'statuses.revenue', 'kinds.revenue'} == set(s) for s in sides), sides
+    assert listed.passed, listed.findings
+    shown = listed.markdown()
+    assert f'{len(sides)} pairs of columns that share only a name are not listed' in shown, shown
+    assert 'computes' not in shown

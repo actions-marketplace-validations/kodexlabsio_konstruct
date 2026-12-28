@@ -14,7 +14,15 @@ from konstruct import Project
 from konstruct.core.graph import Graph, Node, NodeKind
 from konstruct.interfaces.cli import main
 from konstruct.semantics.definitions import parse
-from konstruct.semantics.ontology import derivation, derive, entity_name, id_like, link_key, name_matches
+from konstruct.semantics.ontology import (
+    column_tests,
+    derivation,
+    derive,
+    entity_name,
+    id_like,
+    link_key,
+    name_matches,
+)
 
 
 @pytest.mark.parametrize(
@@ -328,7 +336,7 @@ def test_the_example_ontology(jaffle_built_graph: Path) -> None:
     assert set(entities) == {'customer', 'order', 'payment'}
     assert entities['customer'].relations == ['customers', 'stg_customers']
     assert entities['customer'].term == 'Customer'
-    assert entities['order'].relations == ['orders', 'stg_orders']
+    assert entities['order'].relations == ['finance_orders', 'orders', 'stg_orders']
     measures = {m.name: m for m in ontology.measures}
     assert set(measures) == {'Customer lifetime value', 'Order amount'}
     ltv = measures['Customer lifetime value']
@@ -366,6 +374,40 @@ def test_a_unique_test_on_some_rows_is_no_key() -> None:
     assert all(r.cardinality is None for r in ontology.relationships if r.target == 'customer')
 
 
+@pytest.mark.parametrize(
+    'lenient',
+    [
+        {'where': 'is_current'},
+        {'severity': 'warn'},
+        {'error_if': '>10'},
+        {'severity': 'WARN'},
+        {'namespace': 'lax'},
+        {'test_macro': 'macro.shop.test_not_null'},
+        {'fail_calc': '0'},
+        {'limit': 0},
+    ],
+)
+def test_a_not_null_or_relationships_test_that_does_not_hold_on_every_row_vouches_for_nothing(
+    lenient: dict[str, str],
+) -> None:
+    g = shop()
+    nn = g.add_node(Node('test.shop.nn', 'test', 'not_null', attrs={'test': 'not_null'}))
+    g.add_edge(nn.id, 'model.shop.customers#name', 'tests')
+    rel = g.add_node(Node('test.shop.rel', 'test', 'relationships', attrs={'test': 'relationships'}))
+    g.add_edge(rel.id, 'model.shop.orders#customer_id', 'tests')
+    g.add_edge(rel.id, 'model.shop.customers#customer_id', 'tests', role='relationship target')
+    tests = column_tests(g)
+    assert tests.not_null == {'model.shop.customers#name': ['test.shop.nn']}
+    assert tests.links == {
+        ('model.shop.orders#customer_id', 'model.shop.customers#customer_id'): ['test.shop.rel']
+    }
+    for test in (nn, rel):
+        test.attrs.update(lenient)
+    tests = column_tests(g)
+    assert tests.not_null == {} and tests.links == {}
+    assert not any(r.tested for r in derive(g).relationships)
+
+
 def test_primary_keys_are_keys_and_composite_ones_are_not() -> None:
     g = Graph()
     accounts = _relation(g, 'dim_accounts', ['account_number', 'name'], kind='table')
@@ -382,11 +424,30 @@ def test_primary_keys_are_keys_and_composite_ones_are_not() -> None:
 
 @pytest.mark.parametrize(
     'config',
-    [{'severity': 'warn'}, {'error_if': '>10'}, {'severity': 'warn', 'error_if': '!= 0'}],
-    ids=['a warning', 'ten failures allowed', 'a warning on one failure'],
+    [
+        {'severity': 'warn'},
+        {'error_if': '>10'},
+        {'severity': 'warn', 'error_if': '!= 0'},
+        {'namespace': 'lax'},
+        {'test_macro': 'macro.shop.test_unique'},
+        {'fail_calc': '0'},
+        {'limit': 0},
+    ],
+    ids=[
+        'a warning',
+        'ten failures allowed',
+        'a warning on one failure',
+        "another package's test",
+        "the project's own test macro",
+        'failures counted as none',
+        'no failure fetched',
+    ],
 )
-def test_a_unique_test_whose_failures_do_not_fail_it_is_no_key(config: dict[str, str]) -> None:
-    """A test that only warns, or that lets some rows fail, passes on a column that repeats."""
+def test_a_unique_test_whose_failures_do_not_fail_it_is_no_key(config: dict[str, object]) -> None:
+    """A test that only warns, or that lets some rows fail, passes on a column that repeats; so
+    does one that is not dbt's own (another package's ``unique``, or a ``test_unique`` macro of
+    the project's that replaces dbt's), one whose ``fail_calc`` counts failures as something other
+    than ``count(*)``, and one whose ``limit: 0`` fetches no failing row."""
     g = shop()
     g.nodes['test.shop.unique_customers_customer_id'].attrs.update(config)
     ontology = derive(g)
@@ -629,9 +690,13 @@ def test_the_example_ontology_is_the_same_in_any_order(jaffle_built_graph: Path)
 def test_impact_and_trace_name_the_business_entities_they_reach(jaffle_built_graph: Path) -> None:
     project = Project(jaffle_built_graph)
     impact = project.impact('stg_payments.amount')
-    assert impact.entities == {'customer': ['customers'], 'order': ['orders'], 'payment': ['stg_payments']}
+    assert impact.entities == {
+        'customer': ['customers'],
+        'order': ['finance_orders', 'orders'],
+        'payment': ['stg_payments'],
+    }
     assert '\nBusiness entities (3)\n  customer  customers\n' in str(impact)
-    assert impact.to_dict()['entities']['order'] == ['orders']
+    assert impact.to_dict()['entities']['order'] == ['finance_orders', 'orders']
     trace = project.trace('customers.customer_lifetime_value')
     assert set(trace.entities) == {'customer', 'payment'}
     assert Project(jaffle_built_graph).impact('raw_customers').entities == {

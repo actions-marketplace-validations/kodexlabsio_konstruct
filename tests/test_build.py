@@ -18,6 +18,7 @@ from konstruct.core.graph import Graph, Node
 from konstruct.engine.build import Cache, RelationIndex, build
 from konstruct.engine.config import ConfigError, load_config
 
+from .conftest import cpu_seconds
 from .test_warehouse import require
 
 
@@ -42,6 +43,7 @@ def test_example_builds_every_output(jaffle_built_graph: Path, jaffle_graph: Gra
         'graph.html',
         'explain.json',
         'ontology.yml',
+        'BRIEF.md',
         'cache.json',
     }
     assert jaffle_graph.warnings == []
@@ -49,14 +51,16 @@ def test_example_builds_every_output(jaffle_built_graph: Path, jaffle_graph: Gra
     assert jaffle_graph.meta['inputs'] == {
         'dbt_projects': 1,
         'warehouses': 1,
-        'dbt_models': 5,
+        'dbt_models': 6,
         'airflow_dags': 1,
         'dagster_assets': 0,
         'dagster_ops': 0,
         'definitions': 6,
         'sql_files': 0,
     }
-    assert jaffle_graph.meta['build_seconds'] < 60
+    # The build is timed against its minute in the end-to-end CI job, alone on its runner; here it
+    # shares the machine with the other test workers.
+    assert jaffle_graph.meta['build_seconds'] > 0
 
 
 @pytest.mark.dbt
@@ -116,7 +120,7 @@ def test_example_airflow_tasks_run_dbt_nodes(jaffle_graph: Graph) -> None:
     assert (task + 'dbt_run_staging', 'model.jaffle_shop.orders') not in runs
     assert (task + 'dbt_run_marts', 'model.jaffle_shop.orders') in runs
     tested = {target for source, target in runs if source == task + 'dbt_test'}
-    assert len(tested) == 24
+    assert len(tested) == 26
     assert ('dag.jaffle_shop_daily', task + 'notify_crm') in runs
     assert (task + 'dbt_test', task + 'build_customer_ltv') in edges(jaffle_graph, 'precedes')
 
@@ -207,8 +211,9 @@ def guessed_project(root: Path) -> Graph:
 
 def test_a_build_records_the_relations_whose_columns_it_only_guessed(tmp_path: Path) -> None:
     graph = guessed_project(tmp_path)
-    # m3 also writes what a star over guessed columns passes on, and raw.other is only read.
-    assert graph.guessed_relations() == ['main.m2', 'main.m3', 'raw.other', 'raw.src']
+    # raw.other is only read. m3's star over guessed columns reads region, which its output names
+    # alone, so region is every column m3 has.
+    assert graph.guessed_relations() == ['main.m2', 'raw.other', 'raw.src']
     assert {e.target for e in graph.out_edges('table.main.m3#region', 'derived_from')} == {
         'table.main.m2#region',
         'table.raw.other#region',
@@ -536,9 +541,525 @@ def test_dbt_project_without_artefacts_or_dbt(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv('PATH', str(tmp_path))
     result = build(load_config(tmp_path))
     assert any('dbt is not on PATH' in w for w in result.graph.warnings)
-    # Airflow still parses; dbt tasks cannot be resolved without a manifest.
+    # Without a manifest the models are read from their files, rendered by Konstruct's sandbox,
+    # so the DAG's dbt tasks resolve to them.
     assert result.inputs['airflow_dags'] == 1
-    assert any('matched no dbt nodes' in w for w in result.graph.warnings)
+    assert not any('matched no dbt nodes' in w for w in result.graph.warnings)
+    assert {'customers', 'orders', 'stg_orders'} <= {
+        n.name for n in result.graph.nodes.values() if n.kind == 'model'
+    }
+
+
+# fivetran_utils.fill_staging_columns, as the project's own macro: a NULL of its type for each
+# column the relation lacks, which is every column when the warehouse gives none.
+FILL_STAGING = """\
+{% macro fill_staging_columns(source_columns, staging_columns) -%}
+{%- set names = source_columns|map(attribute='name')|list -%}
+{%- for column in staging_columns %}
+    {% if column.name in names %}{{ column.name }}{% else %}{{ column.null }}{% endif %}
+    as {{ column.name }}{% if not loop.last %},{% endif %}
+{%- endfor %}
+{%- endmacro %}
+"""
+FILLED_STAGING = """\
+with fields as (
+    select
+        {{
+            fill_staging_columns(
+                source_columns=adapter.get_columns_in_relation(source('raw', 'accounts')),
+                staging_columns=[
+                    {'name': 'id', 'null': 'cast(null as varchar(255))'},
+                    {'name': 'amount', 'null': 'cast(null as decimal(28, 6))'},
+                    {'name': 'synced', 'null': 'cast(null as ' ~ dbt.type_timestamp() ~ ')'},
+                    {'name': 'note', 'null': 'null::text'},
+                    {'name': 'tags', 'null': 'cast((null) as text[])'},
+                    {'name': 'deleted', 'null': 'try_cast(cast(null as int) as boolean)'},
+                    {'name': 'first_name', 'null': 'cast(null as text)'},
+                    {'name': 'last_name', 'null': 'null'},
+                    {'name': 'middle_name', 'null': '(null)'},
+                ]
+            )
+        }}
+    from {{ source('raw', 'accounts') }}
+)
+select
+    id,
+    amount,
+    cast(synced as timestamp) as synced,
+    note,
+    tags,
+    coalesce(deleted, false) as deleted,
+    trim(first_name || ' ' || last_name) as full_name,
+    middle_name,
+    'raw' as source_relation,
+    coalesce(null, 5) as fallback,
+    'x' is null as checked,
+    case when true then 1 else null end as chosen,
+    cast(null as int) + 1 as summed
+from fields
+"""
+
+
+def test_no_null_a_template_wrote_for_a_column_it_could_not_find_is_a_known_expression(
+    tmp_path: Path,
+) -> None:
+    """A template that asks the warehouse for a relation's columns gets none from the sandbox, so
+    Fivetran's fill_staging_columns writes a NULL of each column's type, in whatever shape the
+    type and the dialect give it: a column built from those NULLs, through casts and parentheses,
+    or a coalesce, trim or concatenation of them, has no expression, as its value is unknown,
+    while a constant the SQL writes keeps its own, NULL in it or not."""
+    (tmp_path / 'dbt_project.yml').write_text("name: shop\nprofile: shop\nversion: '1.0'\n")
+    (tmp_path / 'macros').mkdir()
+    (tmp_path / 'macros' / 'fill.sql').write_text(FILL_STAGING)
+    (tmp_path / 'models').mkdir()
+    (tmp_path / 'models' / 'sources.yml').write_text(
+        'version: 2\nsources:\n  - name: raw\n    tables: [{name: accounts}]\n'
+    )
+    (tmp_path / 'models' / 'stg_accounts.sql').write_text(FILLED_STAGING)
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    graph = build(config).graph
+    staging = graph.nodes['model.shop.stg_accounts']
+    assert staging.attrs['partial_lineage'] == 'columns_unknown'
+    expressions = {
+        name: graph.nodes[f'model.shop.stg_accounts#{name}'].attrs.get('expression')
+        for name in (
+            *('id', 'amount', 'synced', 'note', 'tags', 'deleted', 'full_name', 'middle_name'),
+            *('source_relation', 'fallback', 'checked', 'chosen', 'summed'),
+        )
+    }
+    assert expressions == dict.fromkeys(expressions, None) | {
+        'source_relation': "'raw'",
+        'fallback': 'COALESCE(NULL, 5)',
+        'checked': "'x' IS NULL",
+        'chosen': 'CASE WHEN TRUE THEN 1 ELSE NULL END',
+        'summed': 'CAST(NULL AS INT) + 1',
+    }
+
+
+def test_a_seed_header_lists_all_its_columns_without_a_catalog(tmp_path: Path) -> None:
+    """With no catalog, a seed's CSV header is every column it has, so ``select *`` over it, and
+    over the models reading it, expands to known columns, and lifetime value composes down to the
+    seed as it does with dbt's artefacts."""
+    shutil.copytree(
+        Path(__file__).resolve().parents[1] / 'examples' / 'jaffle_shop',
+        tmp_path / 'shop',
+        ignore=shutil.ignore_patterns('target', '*.duckdb', 'konstruct-out', 'logs'),
+    )
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    graph = build(config).graph
+    assert not [w for w in graph.warnings if 'SELECT * over relations with unknown columns' in w]
+    assert not any(n.attrs.get('columns_guessed') for n in graph.relations() if n.kind in ('seed', 'model'))
+    found = Explainer(graph).explain(graph.nodes['model.jaffle_shop.customers#customer_lifetime_value'])
+    assert (found.composed, found.sources, found.complete) == (
+        'SUM(raw_payments.amount / 100)',
+        ['raw_payments.amount'],
+        True,
+    )
+
+
+def small_shop(root: Path) -> Path:
+    """A dbt project with no artefacts: a source, a staging model that reads it and a model over
+    the staging model."""
+    (root / 'dbt_project.yml').write_text("name: shop\nprofile: shop\nversion: '1.0'\n")
+    (root / 'models' / 'staging').mkdir(parents=True)
+    (root / 'models' / 'staging' / '__sources.yml').write_text(
+        'version: 2\nsources:\n  - name: ecom\n    schema: raw\n    tables:\n      - name: raw_customers\n'
+        '        columns:\n          - name: id\n          - name: name\n'
+    )
+    (root / 'models' / 'staging' / 'stg_customers.sql').write_text(
+        "with source as (select * from {{ source('ecom', 'raw_customers') }}),\n"
+        'renamed as (select id as customer_id, name as customer_name from source)\n'
+        'select * from renamed\n'
+    )
+    (root / 'models' / 'customers.sql').write_text("select * from {{ ref('stg_customers') }}\n")
+    return root
+
+
+def small_shop_graph(root: Path) -> Graph:
+    """The graph a build from the files of :func:`small_shop`'s project gives."""
+    config = load_config(small_shop(root))
+    config.run_dbt = False
+    return build(config).graph
+
+
+def test_a_model_read_from_its_files_depends_on_the_source_it_reads(tmp_path: Path) -> None:
+    """Without a manifest, a model that reads a source of the project's YAML depends on it, as in
+    dbt's manifest, so the YAML that declares the source is among the files the model follows from."""
+    from konstruct.inputs import dbt
+    from konstruct.inputs.dbt_commit import files_manifest
+
+    project = dbt.read_project(small_shop(tmp_path))
+    assert project is not None
+    manifest = files_manifest(project, list)
+    model = manifest['nodes']['model.shop.stg_customers']
+    assert model['depends_on']['nodes'] == ['source.shop.ecom.raw_customers']
+    assert tmp_path / 'models' / 'staging' / '__sources.yml' in dbt.files_behind(tmp_path, manifest, model)
+
+
+def test_a_model_read_from_its_files_has_the_columns_of_the_source_it_reads(tmp_path: Path) -> None:
+    """Without a manifest, the source a model reads feeds it, and the columns its YAML documents
+    are what the model's SQL is read with: a window over every column of the source gives the model
+    each of them, derived from the source's own."""
+    small_shop(tmp_path)
+    (tmp_path / 'models' / 'staging' / 'stg_ranked.sql').write_text(
+        "select *, rank() over (partition by name order by id) as position from {{ source('ecom', 'raw_customers') }}\n"
+    )
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    graph = build(config).graph
+    source, model = 'source.shop.ecom.raw_customers', 'model.shop.stg_ranked'
+    assert [e.source for e in graph.in_edges(model, 'feeds')] == [source]
+    assert {
+        c.name: sorted(e.target for e in graph.out_edges(c.id, 'derived_from'))
+        for c in graph.columns_of(model)
+    } == {
+        'id': [f'{source}#id'],
+        'name': [f'{source}#name'],
+        'position': [f'{source}#id', f'{source}#name'],
+    }
+
+
+def test_a_macro_that_does_not_parse_is_named_with_the_models_that_call_it(tmp_path: Path) -> None:
+    """A macro file is read block by block, as dbt reads it: a separator tag between two macros
+    costs nothing, and a macro that does not parse costs only itself, named once with its file and
+    the number of models that call it."""
+    small_shop(tmp_path)
+    (tmp_path / 'macros').mkdir()
+    (tmp_path / 'macros' / 'names.sql').write_text(
+        '{% macro label(c) %}{{ c }} as label{% endmacro %}\n{% ################ %}\n'
+        '{% macro broken(c) %}{{ c + }}{% endmacro %}\n'
+    )
+    source = "{{ source('ecom', 'raw_customers') }}"
+    (tmp_path / 'models' / 'labelled.sql').write_text(f"select {{{{ label('name') }}}} from {source}\n")
+    for name in ('first', 'second'):
+        (tmp_path / 'models' / f'{name}.sql').write_text(f"select id, {{{{ broken('id') }}}} from {source}\n")
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    graph = build(config).graph
+    assert [c.name for c in graph.columns_of('model.shop.labelled')] == ['label']
+    assert [w for w in graph.warnings if 'names.sql' in w] == [
+        'dbt: shop: macros/names.sql: the macro broken does not parse; 2 models call it and are read '
+        'without it'
+    ]
+
+
+def test_an_override_of_source_konstruct_cannot_follow_resolves_as_dbt_s_own(tmp_path: Path) -> None:
+    """The usual override of ``source`` ends by calling ``builtins.source``; where it reads what
+    the sandbox does not have (a method of dbt's Relation), each call resolves as dbt's own
+    ``source()``, with a warning, so the model still reads the source."""
+    small_shop(tmp_path)
+    (tmp_path / 'macros').mkdir()
+    (tmp_path / 'macros' / 'source.sql').write_text(
+        "{% macro source(source_name, table_name, database='delta') %}"
+        '{% set rel = builtins.source(source_name, table_name) %}'
+        "{% if target.name == 'prod' %}{% do return(rel.replace_path(database=database)) %}{% endif %}"
+        '{% do return(rel) %}{% endmacro %}'
+    )
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    graph = build(config).graph
+    source, model = 'source.shop.ecom.raw_customers', 'model.shop.stg_customers'
+    assert [e.source for e in graph.in_edges(model, 'feeds')] == [source]
+    assert {
+        c.name: sorted(e.target for e in graph.out_edges(c.id, 'derived_from'))
+        for c in graph.columns_of(model)
+    } == {'customer_id': [f'{source}#id'], 'customer_name': [f'{source}#name']}
+    assert (
+        "dbt: shop: the project's macro source() reads what Konstruct cannot know, so 1 call of it "
+        "resolves as dbt's own source()"
+    ) in graph.warnings
+
+
+def _overriding_shop(root: Path, macros: str) -> Graph:
+    """:func:`small_shop` with the source ``s.legacy``, models ``mid`` and ``orders`` over the
+    shop's source and ``b`` over ``s.legacy``, and ``macros`` as the project's macros: the graph a
+    build of its files gives."""
+    small_shop(root)
+    (root / 'models' / 'legacy.yml').write_text(
+        'version: 2\nsources:\n  - name: s\n    schema: old\n    tables:\n      - name: legacy\n'
+        '        columns:\n          - name: id\n'
+    )
+    for name in ('mid', 'orders'):
+        (root / 'models' / f'{name}.sql').write_text("select id from {{ source('ecom', 'raw_customers') }}\n")
+    (root / 'models' / 'b.sql').write_text("select id from {{ source('s', 'legacy') }}\n")
+    (root / 'macros').mkdir()
+    (root / 'macros' / 'overrides.sql').write_text(macros)
+    config = load_config(root)
+    config.run_dbt = False
+    return build(config).graph
+
+
+def test_an_override_s_call_of_the_other_override_is_followed_with_the_template_s_call(
+    tmp_path: Path,
+) -> None:
+    """An override of ``source`` that sends a name on to the project's ``ref``, whose override
+    reads what the sandbox does not have, is not followed as a whole: the model reads the source
+    it named, as dbt's own ``source()`` gives it, with one warning naming ``source()``, not the
+    model ``ref('mid')`` resolves to alone."""
+    graph = _overriding_shop(
+        tmp_path,
+        "{% macro source(a, b) %}{% if b == 'legacy' %}{{ return(ref('mid')) }}{% endif %}"
+        '{{ return(builtins.source(a, b)) }}{% endmacro %}\n'
+        "{% macro ref(m) %}{% if m == 'mid' %}"
+        "{{ return(builtins.ref('orders').include(database=false)) }}{% endif %}"
+        '{{ return(builtins.ref(m)) }}{% endmacro %}\n',
+    )
+    model = 'model.shop.b'
+    assert [e.source for e in graph.in_edges(model, 'feeds')] == ['source.shop.s.legacy']
+    assert sorted(e.target for e in graph.out_edges(f'{model}#id', 'derived_from')) == [
+        'source.shop.s.legacy#id'
+    ]
+    assert [w for w in graph.warnings if 'resolve' in w] == [
+        "dbt: shop: the project's macro source() reads what Konstruct cannot know, so 1 call of it "
+        "resolves as dbt's own source()"
+    ]
+
+
+@pytest.mark.parametrize(
+    ('macros', 'warnings'),
+    [
+        (
+            # ref and source send each call on to the other with other arguments, without end.
+            '{% macro ref(m, n=0) %}{{ return(source("s", m, n + 1)) }}{% endmacro %}\n'
+            '{% macro source(a, m, n=0) %}{{ return(ref(m, n + 1)) }}{% endmacro %}\n',
+            [
+                "dbt: shop: the project's macro ref() calls an override of ref() or source() more than 8 "
+                'deep, as one that sends each name on to another without end does, so 1 call of it '
+                "resolves as dbt's own ref()",
+                "dbt: shop: the project's macro source() calls an override of ref() or source() more "
+                'than 8 deep, as one that sends each name on to another without end does, so 4 calls of '
+                "it resolve as dbt's own source()",
+            ],
+        ),
+        (
+            # source sends each call on to itself with a list, which is not compared.
+            '{% macro source(a, b, seen=none) %}{% if seen is none %}'
+            '{{ return(source(a, b, [a])) }}{% endif %}{{ return(builtins.source(a, b)) }}{% endmacro %}\n',
+            [
+                "dbt: shop: the project's macro source() calls an override of ref() or source() with "
+                'more than 8 arguments, or one that is not text of up to 1,024 bytes, a number, a '
+                "boolean or none, so 4 calls of it resolve as dbt's own source()"
+            ],
+        ),
+    ],
+)
+def test_a_warning_says_why_an_override_s_calls_were_not_followed(
+    tmp_path: Path, macros: str, warnings: list[str]
+) -> None:
+    """The warning about the calls of an override that resolve as dbt's own says why: here a call
+    beneath them too deep or with arguments not compared, and the model still reads its source."""
+    graph = _overriding_shop(tmp_path, macros)
+    assert [w for w in graph.warnings if 'resolve' in w] == warnings
+    assert [e.source for e in graph.in_edges('model.shop.b', 'feeds')] == ['source.shop.s.legacy']
+
+
+def _labelled_shop(root: Path, macro_paths: str) -> Path:
+    """:func:`small_shop` with ``macro-paths`` as given, and models that call the macros ``label``
+    and ``secret``."""
+    root.mkdir(parents=True, exist_ok=True)
+    small_shop(root)
+    (root / 'dbt_project.yml').write_text(f'name: shop\nprofile: shop\nmacro-paths: {macro_paths}\n')
+    source = "{{ source('ecom', 'raw_customers') }}"
+    (root / 'models' / 'labelled.sql').write_text(f"select {{{{ label('name') }}}} from {source}\n")
+    (root / 'models' / 'told.sql').write_text(f"select {{{{ secret('name') }}}} from {source}\n")
+    return root
+
+
+def test_macro_paths_may_lead_elsewhere_in_the_built_repository_but_never_out_of_it(tmp_path: Path) -> None:
+    """A project in a folder of the repository a build reads (a clone, as a build from GitHub has)
+    may read macros from another folder of it (``../../dbt_macros``), as monorepos of dbt
+    projects do; a path that leads out of the repository, named or through a link, is still not
+    read, and nor is a macro file that is a link out of it, which is not watched either."""
+    from konstruct.inputs import dbt
+
+    repository = tmp_path / 'repository'
+    (repository / '.git').mkdir(parents=True)
+    (repository / 'dbt_macros').mkdir()
+    (repository / 'dbt_macros' / 'label.sql').write_text('{% macro label(c) %}{{ c }} as label{% endmacro %}')
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'secret.sql').write_text('{% macro secret(c) %}{{ c }} as secret{% endmacro %}')
+    (repository / 'dbt_macros' / 'linked.sql').symlink_to(outside / 'secret.sql')
+    (repository / 'escape').symlink_to(outside, target_is_directory=True)
+    root = _labelled_shop(
+        repository / 'projects' / 'shop', "[macros, '../../dbt_macros', '../../../outside', '../../escape']"
+    )
+    project = dbt.read_project(root, repository)
+    assert project is not None and project.macro_paths == [root / 'macros', root / '../../dbt_macros']
+    config = load_config(repository)
+    config.run_dbt = False
+    graph = build(config).graph
+    assert [c.name for c in graph.columns_of('model.shop.labelled')] == ['label']
+    assert 'secret' not in {c.name for c in graph.columns_of('model.shop.told')}
+    for entry in ('../../../outside', '../../escape'):
+        assert (
+            f'dbt: shop: macro-paths names {entry}, outside the project, so it is not read' in graph.warnings
+        )
+    watched = [f['path'] for f in graph.meta['watched_files']]
+    assert 'dbt_macros/label.sql' in watched
+    assert not [p for p in watched if 'outside' in p or 'secret' in p or 'linked' in p], watched
+
+
+def test_a_link_an_untrusted_build_leaves_out_of_a_folder_is_no_changed_input(tmp_path: Path) -> None:
+    """A macro file that is a link leading outside an untrusted project is neither read nor
+    watched, and the graph is not out of date for it: it is a changed input only once it no
+    longer leads outside."""
+    from konstruct import Project
+    from konstruct.engine.watch import changed_inputs
+
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'shared.sql').write_text('{% macro secret(c) %}{{ c }} as secret{% endmacro %}')
+    root = _labelled_shop(tmp_path / 'shop', '[macros]')
+    (root / 'macros').mkdir(exist_ok=True)
+    (root / 'macros' / 'shared.sql').symlink_to(outside / 'shared.sql')
+    config = load_config(root, trusted=False)
+    config.run_dbt = False
+    graph = build(config).graph
+    assert 'secret' not in {c.name for c in graph.columns_of('model.shop.told')}
+    assert graph.meta['watched_links_outside'] == ['macros/shared.sql']
+    assert 'shared.sql' not in json.dumps(graph.meta['watched_files'])
+    assert Project(root).changed_inputs() == []
+    (root / 'macros' / 'shared.sql').unlink()
+    (root / 'macros' / 'shared.sql').write_text('{% macro secret(c) %}{{ c }}{% endmacro %}')
+    assert changed_inputs(root / 'konstruct-out' / 'graph.json', graph) == ['macros/shared.sql']
+
+
+def test_the_links_an_untrusted_build_records_as_left_out_are_the_first_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past as many as it may note, the links left out that a build records are the first by name,
+    whatever order the folder lists them in, so graph.json is the same from one build to the next."""
+    import konstruct.engine.build as build_module
+
+    monkeypatch.setattr(build_module, 'MAX_WATCHED', 2)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'x.sql').write_text('{% macro x() %}1{% endmacro %}')
+    root = _labelled_shop(tmp_path / 'shop', '[macros]')
+    (root / 'macros').mkdir(exist_ok=True)
+    for name in ('d', 'b', 'c', 'a'):
+        (root / 'macros' / f'{name}.sql').symlink_to(outside / 'x.sql')
+    config = load_config(root, trusted=False)
+    config.run_dbt = False
+    graph = build(config).graph
+    assert graph.meta['watched_links_outside'] == ['macros/a.sql', 'macros/b.sql']
+
+
+@pytest.mark.parametrize('trusted', [False, True])
+def test_only_a_trusted_project_reads_macro_paths_above_the_folder_built(
+    tmp_path: Path, trusted: bool
+) -> None:
+    """A project with no repository of its own, inside a folder that is one (a home folder kept in
+    git), does not read macros above the folder the build was asked to read until it is trusted:
+    nothing about the files there reaches graph.json, and the build says what it left out."""
+    home = tmp_path / 'home'
+    (home / '.git').mkdir(parents=True)
+    (home / 'private' / 'macros').mkdir(parents=True)
+    (home / 'private' / 'macros' / 'secret.sql').write_text(
+        '{% macro secret(c) %}{{ c }} as secret{% endmacro %}'
+    )
+    (home / 'private' / 'notes.txt').write_text('not for the graph\n')
+    root = _labelled_shop(home / 'Downloads' / 'stranger', "[macros, '../../private/macros']")
+    config = load_config(root, trusted=trusted)
+    config.run_dbt = False
+    graph = build(config).graph
+    text = (root / 'konstruct-out' / 'graph.json').read_text()
+    assert ('secret' in {c.name for c in graph.columns_of('model.shop.told')}) is trusted
+    assert ('secret.sql' in text) is trusted
+    assert 'notes.txt' not in text
+    warning = (
+        'dbt: shop: macro-paths names ../../private/macros, above the folder Konstruct builds, so it is '
+        'read only once the project is trusted'
+    )
+    assert (warning in graph.warnings) is not trusted
+    # A diff or a review renders a model with the macros the build read it with.
+    from konstruct.engine.trust import trusting
+
+    with trusting(trusted):
+        renderer = Context(graph, root).renderers['model.shop.told']
+    assert ('name as secret' in renderer.render("select {{ secret('name') }}")) is trusted
+
+
+def test_a_build_from_github_says_it_does_not_fetch_macro_paths_above_the_project(tmp_path: Path) -> None:
+    """A build from GitHub fetches the dbt project's folder alone, so a macro path above it is not
+    there, and the warning says so rather than advise trust, which such a build cannot have."""
+    clone = tmp_path / 'clone'
+    (clone / '.git').mkdir(parents=True)
+    root = _labelled_shop(clone / 'projects' / 'shop', "[macros, '../../dbt_macros']")
+    config = load_config(root, trusted=False)
+    config.run_dbt = False
+    config.repository = {'url': 'https://github.com/o/r', 'name': 'o/r', 'project': 'projects/shop'}
+    graph = build(config).graph
+    assert (
+        'dbt: shop: macro-paths names ../../dbt_macros, above the dbt project, which a build from GitHub '
+        'does not fetch, so it is not read'
+    ) in graph.warnings
+    assert not [w for w in graph.warnings if 'trust' in w and 'macro' in w], graph.warnings
+
+
+def test_a_macro_file_of_many_tags_that_never_end_is_read_in_linear_time(tmp_path: Path) -> None:
+    """A macro file of ten megabytes of ``{% macro %}`` tags that never end costs a build no more
+    than reading it, and the warning names only the first of its macros."""
+    small_shop(tmp_path)
+    (tmp_path / 'macros').mkdir()
+    tags = ''.join(f'{{% macro m{n}(a) %}}\n' for n in range(600_000))
+    assert len(tags) > 10_000_000
+    (tmp_path / 'macros' / 'hostile.sql').write_text(tags)
+    (tmp_path / 'models' / 'calls.sql').write_text(
+        "select {{ m7('id') }}, {{ m8('id') }} from {{ ref('customers') }}\n"
+    )
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    started = cpu_seconds()
+    graph = build(config).graph
+    assert cpu_seconds() - started < 5
+    names = ', '.join(f'm{n}' for n in range(10))
+    assert (
+        f'dbt: shop: macros/hostile.sql: the macros {names} and 599,990 more do not parse; 1 model calls '
+        'them and is read without them'
+    ) in graph.warnings
+
+
+def test_a_model_that_does_not_parse_is_named_by_its_file_in_words(tmp_path: Path) -> None:
+    """The warning names the model's file, the line and the dialect, not the parser's classes."""
+    small_shop(tmp_path)
+    (tmp_path / 'models' / 'broken.sql').write_text(
+        "select\n  cast( as int) as x\nfrom {{ ref('stg_customers') }}\n"
+    )
+    config = load_config(tmp_path)
+    config.run_dbt = False
+    config.dialect = 'bigquery'
+    warnings = build(config).graph.warnings
+    assert (
+        'dbt model broken: could not parse the SQL rendered from models/broken.sql at line 2, column 15 '
+        '(dialect bigquery): CAST is missing a required part'
+    ) in warnings
+    assert not [w for w in warnings if 'sqlglot' in w or 'Required keyword' in w]
+
+
+def test_a_model_whose_lineage_fails_is_named_by_its_file_without_its_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The warning names the model's file and the reason, not the query sqlglot's message quotes."""
+    import sqlglot
+
+    import konstruct.core.sql as sql_module
+
+    def fail(*args: object) -> None:
+        raise sqlglot.errors.SqlglotError(
+            "Cannot find column's source with index 1 in query: SELECT 'hunter2'"
+        )
+
+    monkeypatch.setattr(sql_module, '_column_lineage', fail)
+    warnings = small_shop_graph(tmp_path).warnings
+    assert (
+        'dbt model customers: column lineage failed in models/customers.sql: '
+        "Cannot find column's source with index 1 in the query"
+    ) in warnings
+    assert not [w for w in warnings if 'hunter2' in w]
 
 
 def test_relation_index_suffixes_and_placeholders() -> None:
@@ -708,6 +1229,473 @@ def test_repositories_must_be_a_list_of_paths(tmp_path: Path) -> None:
     (tmp_path / 'konstruct.toml').write_text('[repositories]\npaths = ["../other"]\n')
     with pytest.raises(ConfigError, match='repositories is a list of paths'):
         load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ('written', 'read'), [('target = "ci"', 'ci'), ('target = " prod "', 'prod'), ('', None)]
+)
+def test_dbt_target_names_the_target_models_are_read_for(
+    tmp_path: Path, written: str, read: str | None
+) -> None:
+    (tmp_path / 'konstruct.toml').write_text(f'[dbt]\n{written}\n')
+    assert load_config(tmp_path).dbt_target == read
+
+
+@pytest.mark.parametrize('written', ['target = ""', 'target = 3', 'target = ["prod"]'])
+def test_dbt_target_must_name_a_target(tmp_path: Path, written: str) -> None:
+    (tmp_path / 'konstruct.toml').write_text(f'[dbt]\n{written}\n')
+    with pytest.raises(ConfigError, match=r'\[dbt\] target is the name of a dbt target'):
+        load_config(tmp_path)
+
+
+def test_dbt_vars_are_read_from_konstruct_toml_and_the_options_go_over_them(tmp_path: Path) -> None:
+    (tmp_path / 'konstruct.toml').write_text(
+        '[dbt]\nvars = { claims_enabled = true, start = 2024-01-01, regions = ["eu"] }\n'
+    )
+    config = load_config(tmp_path)
+    assert config.dbt_vars == {'claims_enabled': True, 'start': '2024-01-01', 'regions': ['eu']}
+    config.override(vars={'claims_enabled': False})
+    assert config.dbt_vars == {'claims_enabled': False, 'start': '2024-01-01', 'regions': ['eu']}
+    assert config.options['vars'] == {'claims_enabled': False}
+    (tmp_path / 'konstruct.toml').write_text('[dbt]\nrun = false\n')
+    assert load_config(tmp_path).dbt_vars == {}
+
+
+@pytest.mark.parametrize(
+    'written', ['vars = 3', 'vars = ["claims_enabled"]', 'vars = "claims_enabled: true"']
+)
+def test_dbt_vars_must_be_a_table(tmp_path: Path, written: str) -> None:
+    (tmp_path / 'konstruct.toml').write_text(f'[dbt]\n{written}\n')
+    with pytest.raises(ConfigError, match=r'\[dbt\] vars is a mapping of names to values'):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ('text', 'read'),
+    [
+        ('{"claims_enabled": true, "rate": 2}', {'claims_enabled': True, 'rate': 2}),
+        ('{claims_enabled: true, regions: [eu, us]}', {'claims_enabled': True, 'regions': ['eu', 'us']}),
+        ('start: 2024-01-01\nend: null', {'start': '2024-01-01', 'end': None}),
+        ('', {}),
+    ],
+)
+def test_vars_are_yaml_or_json_as_dbt_takes_them(text: str, read: dict[str, Any]) -> None:
+    from konstruct.engine.config import parse_vars
+
+    assert parse_vars(text) == read
+
+
+_ALIASES = 'a: &a [x, x, x, x, x, x, x, x, x, x]\n' + ''.join(
+    f'{n}: &{n} [{", ".join([f"*{p}"] * 10)}]\n' for p, n in zip('abcd', 'bcde', strict=True)
+)
+
+
+@pytest.mark.parametrize(
+    ('text', 'error'),
+    [
+        ('{claims_enabled: [', r'^the value is not YAML or JSON: .+ \(line 1, column \d+\)$'),
+        ('[claims_enabled]', 'the value is a mapping of names to values'),
+        ('claims_enabled', 'the value is a mapping of names to values'),
+        ('{1: true}', 'a var is named by text, not 1'),
+        ('a: ' + '[' * 40 + ']' * 40, 'nests deeper than 32 levels'),
+        ('a: ' + 'x' * 70_000, 'it may be at most 65536'),
+        (_ALIASES, 'holds more than 10000 values'),
+    ],
+)
+def test_vars_that_are_not_a_mapping_or_too_large_are_refused(text: str, error: str) -> None:
+    from konstruct.engine.config import parse_vars
+
+    with pytest.raises(ConfigError, match=error):
+        parse_vars(text)
+
+
+@pytest.mark.parametrize(
+    ('text', 'error'),
+    [
+        ('a: 9223372036854775808', r'the value: a holds 9223372036854775808, outside'),
+        ('a: [1, -9223372036854775809]', r'the value: a holds -9223372036854775809, outside'),
+        ('a: {b: .nan}', r'the value: a holds nan, which JSON cannot hold'),
+        ('a: .inf', r'the value: a holds inf, which JSON cannot hold'),
+        ('a: -1.0e+400', r'the value: a holds -inf, which JSON cannot hold'),
+        # Within 64 KiB as text, but larger once its aliases are written out.
+        ('a: &a ' + 'x' * 20_000 + '\nb: [*a, *a, *a, *a]', r'the value is more than 65536 bytes as JSON'),
+        # 60 KB that its aliases would make 200 MB: refused as it is read, before it is written.
+        ('a: &a ' + 'x' * 40_000 + '\nb: [' + ', '.join(['*a'] * 5_000) + ']', r'is more than 65536 bytes'),
+        # Numbers, not text, that take it past the bound once written out.
+        (
+            'a: &a [' + ', '.join(['123456789'] * 1_000) + ']\nb: [' + ', '.join(['*a'] * 7) + ']',
+            r'the value is \d+ bytes as JSON; it may be at most 65536',
+        ),
+    ],
+)
+def test_vars_json_cannot_hold_are_refused(text: str, error: str) -> None:
+    """graph.json records the vars as JSON, which holds no number beyond 64 bits and no NaN or
+    infinity, so such a value is refused where it is given rather than failing the build."""
+    from konstruct.engine.config import parse_vars
+
+    with pytest.raises(ConfigError, match=error):
+        parse_vars(text)
+    assert parse_vars('a: [9223372036854775807, -9223372036854775808, 1.5e+300]') == {
+        'a': [2**63 - 1, -(2**63), 1.5e300]
+    }
+
+
+@pytest.mark.parametrize(
+    ('written', 'error'),
+    [
+        ('vars = { big = 9223372036854775808 }', r'\[dbt\] vars: big holds 9223372036854775808, outside'),
+        ('vars = { rate = nan }', r'\[dbt\] vars: rate holds nan, which JSON cannot hold'),
+        ('vars = { rate = { top = -inf } }', r'\[dbt\] vars: rate holds -inf, which JSON cannot hold'),
+        (
+            f'vars = {{ text = "{"x" * 70_000}" }}',
+            r'\[dbt\] vars is more than 65536 bytes as JSON',
+        ),
+    ],
+)
+def test_a_repositorys_vars_json_cannot_hold_are_refused(tmp_path: Path, written: str, error: str) -> None:
+    """A repository's konstruct.toml, which `konstruct build OWNER/REPO` reads untrusted, is held
+    to the same bounds as --vars: an error that names the setting, not a failed write of graph.json."""
+    (tmp_path / 'konstruct.toml').write_text(f'[dbt]\n{written}\n')
+    with pytest.raises(ConfigError, match=error):
+        load_config(tmp_path, trusted=False)
+
+
+def _gated_project(root: Path) -> None:
+    """A dbt project without a manifest whose ``claims`` model a var enables, reading the column
+    another var names."""
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text('name: shop\nprofile: shop\n')
+    (root / 'models' / 'orders.sql').write_text('select 1 as id, 2 as amount, 3 as tax')
+    (root / 'models' / 'claims.sql').write_text(
+        "{{ config(enabled=var('claims_enabled', false)) }}\n"
+        "select id, {{ var('measure', 'amount') }} as total from {{ ref('orders') }}"
+    )
+
+
+def test_vars_given_to_the_build_enable_a_model_and_change_its_lineage(tmp_path: Path) -> None:
+    from konstruct import Project
+
+    _gated_project(tmp_path)
+    project = Project(tmp_path)
+    graph = project.build(run_dbt=False, warehouses=False, update=True).graph
+    assert 'model.shop.orders' in graph.nodes and 'model.shop.claims' not in graph.nodes
+    assert 'dbt_vars' not in graph.meta
+    for measure in ('amount', 'tax'):
+        # Built with the cache of the last build: a var that changes the SQL is analysed afresh.
+        given = {'claims_enabled': True, 'measure': measure}
+        graph = project.build(run_dbt=False, warehouses=False, update=True, vars=given).graph
+        column = graph.column('model.shop.claims', 'total')
+        assert column is not None
+        assert [e.target for e in graph.out_edges(column.id, 'derived_from')] == [
+            f'model.shop.orders#{measure}'
+        ]
+        assert graph.meta['dbt_vars'] == given
+    # konstruct.toml's vars, and those given over them.
+    (tmp_path / 'konstruct.toml').write_text('[dbt]\nvars = { claims_enabled = true }\n')
+    assert 'model.shop.claims' in Project(tmp_path).build(run_dbt=False, warehouses=False).graph.nodes
+    graph = Project(tmp_path).build(run_dbt=False, warehouses=False, vars={'claims_enabled': False}).graph
+    assert 'model.shop.claims' not in graph.nodes
+
+
+def test_the_vars_reach_every_repository_alike_at_the_head_and_the_base(tmp_path: Path) -> None:
+    """dbt's vars are those of one invocation, so the vars a build reads its own dbt projects with
+    (``[dbt] vars`` with ``--vars`` over them) reach the dbt projects of every repository it lists,
+    over that repository's own, and a base built from a commit reads them alike."""
+    import subprocess
+
+    from konstruct import Project
+    from konstruct.analysis.sensitivity import base_graph
+    from konstruct.inputs.dbt import built_vars
+
+    root = tmp_path / 'repo'
+    _gated_project(root / 'inner')
+    (root / 'inner' / 'dbt_project.yml').write_text('name: inner\nprofile: inner\n')
+    # The project's own dbt project is another, so the inner one is read as a repository it lists.
+    (root / 'shop' / 'models').mkdir(parents=True)
+    (root / 'shop' / 'dbt_project.yml').write_text('name: shop\n')
+    (root / 'shop' / 'models' / 'kept.sql').write_text('select 1 as id')
+    (root / 'konstruct.toml').write_text(
+        'repositories = ["inner"]\n[dbt]\nprojects = ["shop"]\nvars = { claims_enabled = true }\n'
+    )
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
+    for args in (['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'base']):
+        subprocess.run(['git', '-C', str(root), *identity, *args], check=True, capture_output=True)
+    for given in ({}, {'measure': 'tax'}):
+        head = Project(root).build(run_dbt=False, warehouses=False, vars=given).graph
+        assert head.meta.get('dbt_vars', {}) == given
+        base = base_graph(root, 'HEAD', vars=built_vars(head))
+        assert base is not None
+        for graph in (head, base):
+            column = graph.column('model.inner.claims', 'total')
+            assert column is not None, given
+            assert [e.target for e in graph.out_edges(column.id, 'derived_from')] == [
+                f'model.inner.orders#{given.get("measure", "amount")}'
+            ]
+
+
+def test_a_base_reads_its_own_dbt_vars_under_the_vars_given(tmp_path: Path) -> None:
+    """graph.json records only the vars the build was given (--vars), not the working tree's
+    [dbt] vars, so a base built from a commit reads that commit's own [dbt] vars with the vars
+    given over them, as the build read the working tree's."""
+    import subprocess
+
+    from konstruct import Project
+    from konstruct.analysis.sensitivity import base_graph
+    from konstruct.inputs.dbt import built_vars
+
+    root = tmp_path / 'repo'
+    _gated_project(root)
+    (root / '.gitignore').write_text('konstruct-out/\n')
+    toml = root / 'konstruct.toml'
+    toml.write_text('[dbt]\nvars = { measure = "tax" }\n')
+    identity = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false']
+    for args in (['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'base']):
+        subprocess.run(['git', '-C', str(root), *identity, *args], check=True, capture_output=True)
+    toml.write_text('[dbt]\nvars = { measure = "amount" }\n')
+
+    def total(graph: Any) -> list[str]:
+        column = graph.column('model.shop.claims', 'total')
+        assert column is not None
+        return [e.target for e in graph.out_edges(column.id, 'derived_from')]
+
+    head = Project(root).build(run_dbt=False, warehouses=False, vars={'claims_enabled': True}).graph
+    assert head.meta['dbt_vars'] == {'claims_enabled': True}
+    assert total(head) == ['model.shop.orders#amount']
+    base = base_graph(root, 'HEAD', vars=built_vars(head))
+    assert base is not None
+    assert total(base) == ['model.shop.orders#tax']
+    # The vars given go over the base's own, as over the working tree's.
+    head = (
+        Project(root)
+        .build(run_dbt=False, warehouses=False, vars={'claims_enabled': True, 'measure': 'id'})
+        .graph
+    )
+    base = base_graph(root, 'HEAD', vars=built_vars(head))
+    assert base is not None and total(head) == total(base) == ['model.shop.orders#id']
+
+
+def _vars_dbt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A `dbt` on PATH that writes a manifest of the ``orders`` model, and of ``claims`` when its
+    ``--vars`` enable it, as dbt leaves a disabled model out, and records each run's arguments."""
+    import stat
+    import sys
+
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    log = tmp_path / 'dbt-runs'
+    fake = bin_dir / 'dbt'
+    fake.write_text(
+        f'#!{sys.executable}\n'
+        'import json, pathlib, sys, uuid\n'
+        'args = sys.argv[1:]\n'
+        f'with open({str(log)!r}, "a") as f:\n'
+        '    f.write(json.dumps(args) + "\\n")\n'
+        'given = json.loads(args[args.index("--vars") + 1]) if "--vars" in args else {}\n'
+        'names = ["orders"] + (["claims"] if given.get("claims_enabled") else [])\n'
+        'nodes = {f"model.shop.{n}": {"unique_id": f"model.shop.{n}", "resource_type": "model",\n'
+        '    "name": n, "alias": n, "package_name": "shop", "database": "db", "schema": "main",\n'
+        '    "relation_name": f\'"db"."main"."{n}"\', "original_file_path": f"models/{n}.sql",\n'
+        '    "fqn": ["shop", n], "raw_code": "select 1 as id", "compiled_code": "select 1 as id",\n'
+        '    "language": "sql", "depends_on": {"nodes": [], "macros": []}, "config": {},\n'
+        '    "columns": {}} for n in names}\n'
+        'pathlib.Path("target").mkdir(exist_ok=True)\n'
+        'pathlib.Path("target/manifest.json").write_text(json.dumps(\n'
+        '    {"metadata": {"invocation_id": str(uuid.uuid4()), "adapter_type": "duckdb",\n'
+        '        "project_name": "shop"}, "nodes": nodes}))\n'
+    )
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv('PATH', f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.setenv('KONSTRUCT_TRUST_CONFIG', '1')
+    # The vars dbt was run with are recorded in the user's cache, which CI does not keep.
+    for variable in ('CI', 'GITHUB_ACTIONS'):
+        monkeypatch.delenv(variable, raising=False)
+    return log
+
+
+def test_a_manifest_made_with_other_vars_is_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """dbt decides which models a var enables when it writes the manifest, so a manifest made with
+    other vars than the build's is stale: dbt runs again with the build's, and a later build
+    without vars no longer keeps the model the earlier vars enabled."""
+    from konstruct import Project
+
+    log = _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root)
+    project = Project(root)
+
+    def runs() -> list[list[str]]:
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
+
+    graph = project.build(warehouses=False, vars={'claims_enabled': True}).graph
+    assert 'model.shop.claims' in graph.nodes
+    assert runs()[-1][-2:] == ['--vars', '{"claims_enabled":true}']
+    graph = project.build(warehouses=False, vars={'claims_enabled': True}).graph
+    assert len(runs()) == 1 and 'model.shop.claims' in graph.nodes
+    graph = project.build(warehouses=False).graph
+    assert len(runs()) == 2 and '--vars' not in runs()[-1]
+    assert 'model.shop.claims' not in graph.nodes
+    project.build(warehouses=False)
+    assert len(runs()) == 2
+    # A record of other vars than those a manifest dbt wrote since was made with does not apply.
+    log.unlink()
+    project.build(warehouses=False, vars={'claims_enabled': True})
+    assert len(runs()) == 1
+    manifest = root / 'target' / 'manifest.json'
+    manifest.write_text(manifest.read_text().replace('"invocation_id": "', '"invocation_id": "0'))
+    project.build(warehouses=False)
+    assert len(runs()) == 1
+
+
+def _dbt_runs(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
+
+
+def test_the_vars_a_manifest_was_made_with_follow_it_into_any_output_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record of the vars dbt was run with is the manifest's, not an output directory's: a
+    build into another directory, without the vars, finds the manifest made with them and runs
+    dbt again, so the model they enabled is gone."""
+    from konstruct.interfaces.cli import main
+
+    log = _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root)
+    assert main(['build', str(root), '-q', '--no-warehouse', '--vars', '{claims_enabled: true}']) == 0
+    assert len(_dbt_runs(log)) == 1
+    graph = json.loads((root / 'konstruct-out' / 'graph.json').read_text())
+    assert 'model.shop.claims' in {n['id'] for n in graph['nodes']}
+    other = tmp_path / 'o3'
+    assert main(['build', str(root), '-q', '--no-warehouse', '--out', str(other)]) == 0
+    assert len(_dbt_runs(log)) == 2 and '--vars' not in _dbt_runs(log)[-1]
+    graph = json.loads((other / 'graph.json').read_text())
+    assert 'model.shop.claims' not in {n['id'] for n in graph['nodes']}
+    assert 'dbt_vars' not in graph['meta']
+    assert not (root / 'konstruct-out' / 'dbt_vars.json').exists()
+
+
+def test_the_vars_are_recorded_as_soon_as_dbt_writes_the_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build that stops after dbt ran, before it finishes, has already recorded the vars dbt
+    wrote the manifest with, so the next build without them runs dbt again."""
+    from konstruct import Project
+    from konstruct.inputs import dbt
+
+    log = _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root)
+
+    def stop(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError('stopped')
+
+    with monkeypatch.context() as patched:
+        patched.setattr(dbt, 'load', stop)
+        with pytest.raises(RuntimeError, match='stopped'):
+            Project(root).build(warehouses=False, vars={'claims_enabled': True})
+    assert len(_dbt_runs(log)) == 1
+    graph = Project(root).build(warehouses=False).graph
+    assert len(_dbt_runs(log)) == 2 and 'model.shop.claims' not in graph.nodes
+
+
+def test_a_listed_repository_built_on_its_own_runs_dbt_again_without_the_vars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The vars a build gives the dbt projects of a repository it lists are recorded with their
+    manifests, so building that repository on its own, without them, runs dbt again."""
+    from konstruct import Project
+
+    log = _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root / 'inner')
+    (root / 'konstruct.toml').write_text('repositories = ["inner"]\n')
+    graph = Project(root).build(warehouses=False, vars={'claims_enabled': True}).graph
+    assert len(_dbt_runs(log)) == 1 and 'model.shop.claims' in graph.nodes
+    graph = Project(root / 'inner').build(warehouses=False).graph
+    assert len(_dbt_runs(log)) == 2 and 'model.shop.claims' not in graph.nodes
+    graph = Project(root / 'inner').build(warehouses=False).graph
+    assert len(_dbt_runs(log)) == 2
+
+
+def test_a_crafted_vars_file_in_the_output_directory_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Earlier builds kept the vars in konstruct-out/dbt_vars.json, which a repository can commit;
+    the file is no longer read or written, so one nested past what JSON can write breaks nothing."""
+    from konstruct import Project
+
+    log = _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root)
+    crafted = '{"version": 1, "projects": {"other": {"manifest": [0, 0], "vars": {"a": %s}}}}' % (
+        '[' * 600 + ']' * 600
+    )
+    (root / 'konstruct-out').mkdir()
+    (root / 'konstruct-out' / 'dbt_vars.json').write_text(crafted)
+    graph = Project(root).build(warehouses=False, vars={'claims_enabled': True}).graph
+    assert len(_dbt_runs(log)) == 1 and 'model.shop.claims' in graph.nodes
+    assert (root / 'konstruct-out' / 'dbt_vars.json').read_text() == crafted
+
+
+def test_a_manifest_made_with_other_vars_is_a_warning_when_dbt_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without running dbt the manifest is read as it is, so the models it enables follow the vars
+    dbt was run with, not the build's, and the build says so."""
+    from konstruct import Project
+
+    _vars_dbt(tmp_path, monkeypatch)
+    root = tmp_path / 'repo'
+    _gated_project(root)
+    project = Project(root)
+    project.build(warehouses=False)
+    graph = project.build(run_dbt=False, warehouses=False, vars={'claims_enabled': True}).graph
+    assert 'model.shop.claims' not in graph.nodes
+    [warning] = [w for w in graph.warnings if 'vars' in w]
+    assert warning == (
+        'dbt: shop: target/manifest.json was not made with the vars this build is given '
+        '([dbt] vars and --vars), and running dbt is disabled; the models it enables, and their '
+        'compiled SQL, follow the vars dbt was run with: run dbt with the same vars, or let Konstruct run it'
+    )
+    [source] = [s for s in graph.meta['sources'] if s['input'] == 'dbt']
+    assert source['note'] == 'manifest was made with other vars; running dbt is disabled'
+    graph = project.build(run_dbt=False, warehouses=False).graph
+    assert not any('vars' in w for w in graph.warnings)
+    from konstruct.interfaces.status import inspect
+
+    assert inspect(root).dbt_projects[0]['artefacts'].startswith('artefacts up to date')
+    (root / 'konstruct.toml').write_text('[dbt]\nvars = { claims_enabled = true }\n')
+    assert inspect(root).dbt_projects[0]['artefacts'] == (
+        'target/manifest.json was made with other vars than [dbt] vars'
+    )
+
+
+def test_a_manifest_that_links_to_itself_is_read_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repository may commit ``target/manifest.json`` as a link to itself, which cannot be
+    resolved: the build reads the models from their files, as for a manifest that is not there,
+    and neither the record of its vars nor the check that it is inside the project fails."""
+    from konstruct import Project
+    from konstruct.interfaces.status import inspect
+
+    for variable in ('CI', 'GITHUB_ACTIONS'):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+    root = tmp_path / 'repo'
+    (root / 'models').mkdir(parents=True)
+    (root / 'dbt_project.yml').write_text("name: shop\nprofile: shop\nmodel-paths: ['models']\n")
+    (root / 'models' / 'orders.sql').write_text('select 1 as id\n')
+    (root / 'target').mkdir()
+    (root / 'target' / 'manifest.json').symlink_to('manifest.json')
+    for _ in range(2):  # and again, with the first build's graph.json beside it
+        graph = Project(root).build(warehouses=False).graph
+        assert 'model.shop.orders' in graph.nodes
+        assert any(w.startswith('dbt: shop: target/manifest.json is missing') for w in graph.warnings)
+    assert inspect(root).dbt_projects[0]['artefacts'] == 'no target/manifest.json yet'
 
 
 def test_an_input_changed_while_the_build_runs_is_reported_changed(
@@ -1002,8 +1990,6 @@ def test_a_helper_module_beside_a_dag_is_not_an_input(tmp_path: Path) -> None:
 
 
 def test_a_folder_of_many_files_beside_an_input_stays_small_and_quick(tmp_path: Path) -> None:
-    import time
-
     from konstruct import Project
 
     (tmp_path / 'dags').mkdir()
@@ -1023,9 +2009,9 @@ def test_a_folder_of_many_files_beside_an_input_stays_small_and_quick(tmp_path: 
     assert len(json.dumps(graph.meta['watched_siblings'])) < 40 * 5001
 
     def check() -> float:
-        started = time.perf_counter()
+        started = cpu_seconds()
         assert project.changed_inputs() == []
-        return time.perf_counter() - started
+        return cpu_seconds() - started
 
     untouched = min(check() for _ in range(5))
     assert untouched < 1.0
@@ -1313,3 +2299,45 @@ def test_the_example_names_each_reading_of_a_cte_two_others_read(jaffle_graph: G
     ]
     readings = {m for t in texts for m in re.findall(r'stg_orders#[\d/]+', t)}
     assert len(readings) == 2, texts
+
+
+def test_an_untrusted_build_watches_a_bounded_number_of_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The files a build records to tell when the graph is out of date are bounded while the
+    project is untrusted, so a repository of countless files cannot swell graph.json; reaching
+    the bound is a warning."""
+    from konstruct.engine import build as building
+    from konstruct.engine.config import load_config
+
+    monkeypatch.setattr(building, 'MAX_WATCHED', 3)
+    (tmp_path / 'jobs').mkdir()
+    for index in range(6):
+        (tmp_path / 'jobs' / f'x{index}.sql').write_text(f'create table main.x{index} as select 1 as one\n')
+    for trusted in (False, True):
+        config = load_config(tmp_path, trusted=trusted)
+        config.override(run_dbt=False, warehouses=False)
+        graph = building.build(config).graph
+        watched = graph.meta['watched_files']
+        warned = [w for w in graph.warnings if 'files of an untrusted project' in w]
+        if trusted:
+            assert len(watched) == 6 and not warned
+        else:
+            assert len(watched) == 3 and len(graph.meta['watched']) == 3
+            assert warned == [
+                'the build watches at most 3 files of an untrusted project for changes, so a change '
+                'to any other does not mark the graph out of date'
+            ]
+
+
+def test_a_sql_file_that_is_not_utf8_is_skipped_with_a_warning(tmp_path: Path) -> None:
+    root = tmp_path / 'p'
+    (root / 'sql').mkdir(parents=True)
+    (root / 'sql' / 'ok.sql').write_text('CREATE TABLE a.b AS SELECT 1 AS x;\n', encoding='utf-8')
+    (root / 'sql' / 'latin.sql').write_bytes(b"CREATE TABLE a.c AS SELECT 'caf\xe9' AS y;\n")
+    from konstruct import Project
+
+    project = Project(root)
+    project.build(run_dbt=False, warehouses=False)
+    assert any('latin.sql' in w and 'not valid UTF-8' in w for w in project.graph.warnings)
+    assert any((n.relation or '').endswith('a.b') for n in project.graph.relations())

@@ -1,6 +1,6 @@
 //! The parts of Konstruct that run natively: graph traversal, name resolution, search, formula
 //! identity, the topic routing of Kafka Connect configuration, the readers of Airflow DAG files
-//! and Dagster definitions, and `konstruct serve`.
+//! and Dagster definitions, the renderer of dbt's Jinja, and `konstruct serve`.
 //!
 //! The Python package `konstruct` keeps its whole API; these modules hold the work that is
 //! faster as compiled code, and the `python` feature exposes them as `konstruct._core`. Without
@@ -24,27 +24,68 @@ macro_rules! routine {
     };
 }
 
+pub mod adf;
 pub mod airflow;
+pub mod alteryx;
+pub mod answers;
+pub mod assure;
+pub mod atlas;
+pub mod attest;
+pub mod brief;
+pub mod conform;
+pub mod crew;
 pub mod dagster;
+pub mod datafile;
+pub mod dbt;
+pub mod difflib;
+pub mod diligence;
 pub mod discover;
+pub mod facts;
+pub mod flowsql;
 pub mod fnv;
+pub mod glossary;
 pub mod graph;
+pub mod guard;
+pub mod handshake;
+pub mod hcl;
+pub mod heal;
 pub mod identity;
+pub mod informatica;
+pub mod jinja;
+pub mod joins;
 pub mod json;
+pub mod keypath;
 pub mod keys;
+pub mod layout;
 pub mod load;
+pub mod memory;
 #[cfg(feature = "python")]
 pub(crate) mod model;
 pub mod names;
+pub mod odcs;
+pub mod plan;
+pub mod pledge;
+pub mod proof;
 pub mod pysyntax;
+pub mod redefine;
 pub mod route;
 pub mod scan;
 pub mod search;
+pub mod seedfiles;
 pub mod serve;
+pub mod simulate;
+pub mod snapshot;
+pub mod spark;
+pub mod ssis;
+pub(crate) mod stack;
 pub mod substring;
+pub mod twin;
+pub mod usage;
 pub mod vector;
+pub mod whymoved;
 pub mod words;
 pub mod write;
+pub mod xmlin;
 pub mod yaml;
 
 #[cfg(test)]
